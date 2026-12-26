@@ -90,6 +90,9 @@ def setup_logging() -> None:
     access = logging.getLogger("uvicorn.access")
     if not any(isinstance(item, QuietPollingAccessFilter) for item in access.filters):
         access.addFilter(QuietPollingAccessFilter())
+    for h in access.handlers:
+        if not any(isinstance(item, QuietPollingAccessFilter) for item in h.filters):
+            h.addFilter(QuietPollingAccessFilter())
 
 
 class EventLogger:
