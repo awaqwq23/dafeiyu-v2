@@ -1175,7 +1175,7 @@ if astrbot is not None:
                     )
                     sent_bubbles += 1
                 for bundle in forward_bundles:
-                    uin = bot_qq if bot_qq.isdigit() else "849697616"
+                    uin = bot_qq if bot_qq.isdigit() else "10000"
                     nodes = []
                     for node in bundle.get("nodes") or []:
                         if not isinstance(node, dict):

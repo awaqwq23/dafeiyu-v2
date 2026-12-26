@@ -67,9 +67,9 @@ services:
     shm_size: 256m
     environment:
       TZ: Asia/Shanghai
-      DAFEIYU_BOT_QQ: "${DAFEIYU_BOT_QQ:-849697616}"
+      DAFEIYU_BOT_QQ: "${DAFEIYU_BOT_QQ:-}"
       ASTRBOT_WS_URL: "ws://astrbot:16199/ws"
-      ONEBOT_WS_TOKEN: "${ONEBOT_WS_TOKEN:-dafeiyu_neronet_ws_token_2026}"
+      ONEBOT_WS_TOKEN: "${ONEBOT_WS_TOKEN:-}"
     ports:
       - "127.0.0.1:15100:5100"
       - "127.0.0.1:16080:6080"

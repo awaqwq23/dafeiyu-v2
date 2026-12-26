@@ -28,8 +28,8 @@ def main(compose: bool = False) -> int:
     (data_dir / "neronet").mkdir(parents=True, exist_ok=True)
     (data_dir / "neronet-qq-config").mkdir(parents=True, exist_ok=True)
 
-    ws_token = sidecar_env.get("ONEBOT_WS_TOKEN", "dafeiyu_neronet_ws_token_2026")
-    bot_qq = sidecar_env.get("DAFEIYU_BOT_QQ", "849697616")
+    ws_token = sidecar_env.get("ONEBOT_WS_TOKEN", "")
+    bot_qq = sidecar_env.get("DAFEIYU_BOT_QQ", "")
 
     cmd_cfg_path = astrbot_dir / "cmd_config.json"
     if cmd_cfg_path.exists():

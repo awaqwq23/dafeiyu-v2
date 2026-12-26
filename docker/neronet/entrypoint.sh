@@ -8,9 +8,9 @@ export PATH="/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sb
 export DISPLAY=:99
 export NERONET_UPDATE_CHECK=0
 
-BOT_QQ="${DAFEIYU_BOT_QQ:-849697616}"
+BOT_QQ="${DAFEIYU_BOT_QQ:-}"
 WS_URL="${ASTRBOT_WS_URL:-ws://astrbot:16199/ws}"
-WS_TOKEN="${ONEBOT_WS_TOKEN:-dafeiyu_neronet_ws_token_2026}"
+WS_TOKEN="${ONEBOT_WS_TOKEN:-}"
 
 mkdir -p /home/fish/neronet/config /home/fish/.config/QQ /home/fish/run /tmp/.X11-unix
 chmod 1777 /tmp/.X11-unix
