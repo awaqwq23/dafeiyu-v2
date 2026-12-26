@@ -339,7 +339,7 @@ def test_text_failover_and_recovery(config, db, monkeypatch):
         async with OpenDesignClient(config, BudgetGovernor(config, db), transport=httpx.MockTransport(reply)) as llm:
             for route in ("chat", "background", "t2_chat", "chat"):
                 assert await llm.complete([], route) == "OK"
-            assert db.list_rows("budget_ledger", limit=1)[0]["credits_used"] == 0
+            assert db.list_rows("budget_ledger", limit=1)[0]["credits_used"] > 0
             await llm.chat([], route="chat", images=["https://example.org/test.png"])
 
     asyncio.run(run())

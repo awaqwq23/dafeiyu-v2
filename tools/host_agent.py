@@ -667,9 +667,12 @@ class HostAgentService:
         self._procs: dict[str, asyncio.subprocess.Process] = {}
         self._agy_quota_cache: tuple[float, list[dict[str, str]]] = (0.0, [])
         self._agy_quota_refreshing = False
+        self._status_cache: tuple[float, dict[str, Any]] | None = None
+        self._status_refreshing = False
         self._load_persisted_jobs()
-        # Pre-warm agy quota cache asynchronously so /v1/status responds instantly.
+        # Pre-warm agy quota & status caches asynchronously so /v1/status responds instantly.
         self._trigger_agy_quota_refresh()
+        self._trigger_status_refresh()
 
     def _load_persisted_jobs(self) -> None:
         if not self.jobs_file.is_file():
@@ -1504,7 +1507,7 @@ class HostAgentService:
             with suppress(OSError):
                 out_path.unlink(missing_ok=True)
 
-    def get_status(self) -> dict[str, Any]:
+    def _build_status_snapshot(self) -> dict[str, Any]:
         codex_exe = find_codex_exe(self.codex_exe_override, self.codex_home)
         agy_exe = find_agy_exe(self.agy_exe_override)
 
@@ -1526,21 +1529,11 @@ class HostAgentService:
         codex_mcp = sorted((codex_cfg.get("mcp_servers") or {}).keys()) if isinstance(codex_cfg.get("mcp_servers"), dict) else []
         codex_sessions = self.list_codex_sessions(limit=8)
 
-        agy_usage: list[dict[str, str]] = []
-        if agy_exe:
-            code, stdout, _ = _run_quick_cmd([agy_exe, "usage"], timeout=15.0)
-            if code == 0:
-                agy_usage = _parse_agy_usage_output(stdout)
+        # Reuse async-cached Antigravity usage instead of blocking /v1/status on CLI.
+        _, agy_usage = self._agy_quota_cache
         agy_sessions = self.list_antigravity_sessions(limit=8)
 
-        running_jobs = [job.to_dict() for job in self.jobs.values() if job.status in {"queued", "running"}]
-        recent_jobs = [job.to_dict() for job in list(self.jobs.values())[-8:]]
-
         return {
-            "ok": True,
-            "service": "dafeiyu-host-agent",
-            "uptime_sec": round(time.monotonic() - self.started_at, 1),
-            "default_workdir": self.default_workdir,
             "codex": {
                 "available": bool(codex_exe),
                 "exe_path": codex_exe,
@@ -1560,9 +1553,42 @@ class HostAgentService:
                 "running_sessions": [s for s in agy_sessions if s["status"] == "running"],
                 "recent_sessions": agy_sessions[:5],
             },
+            "workspace_count": len(self.list_known_workspaces()),
+        }
+
+    def _trigger_status_refresh(self) -> None:
+        if self._status_refreshing:
+            return
+        self._status_refreshing = True
+
+        def _worker() -> None:
+            try:
+                snap = self._build_status_snapshot()
+                self._status_cache = (time.monotonic(), snap)
+            finally:
+                self._status_refreshing = False
+
+        threading.Thread(target=_worker, daemon=True, name="status-cache-refresh").start()
+
+    def get_status(self) -> dict[str, Any]:
+        now_m = time.monotonic()
+        if self._status_cache is None:
+            snap = self._build_status_snapshot()
+            self._status_cache = (now_m, snap)
+        else:
+            cached_at, snap = self._status_cache
+            if (now_m - cached_at) >= 20.0:
+                self._trigger_status_refresh()
+        running_jobs = [job.to_dict() for job in self.jobs.values() if job.status in {"queued", "running"}]
+        recent_jobs = [job.to_dict() for job in list(self.jobs.values())[-8:]]
+        return {
+            "ok": True,
+            "service": "dafeiyu-host-agent",
+            "uptime_sec": round(time.monotonic() - self.started_at, 1),
+            "default_workdir": self.default_workdir,
+            **snap,
             "active_jobs": running_jobs,
             "recent_jobs": recent_jobs,
-            "workspace_count": len(self.list_known_workspaces()),
         }
 
     # ------------------------------------------------------------------

@@ -30,6 +30,19 @@ def _needs_reasoning_headroom(model_id: str) -> bool:
     return any(token in lowered for token in ("pro", "reasoner", "kimi-k3", "glm-5"))
 
 
+def _estimate_custom_multiplier(host: str, model_id: str) -> float:
+    low = (model_id or "").lower()
+    if "pro" in low:
+        return 1.0
+    if "kimi" in low:
+        return 1.2
+    if "qwen" in low or "glm" in low:
+        return 0.4
+    if "flash" in low or "eco" in low:
+        return 0.5
+    return 0.6 if "api.deepseek.com" in (host or "").lower() else 0.5
+
+
 def beijing_period(now: datetime) -> str:
     return next(label for end, label in (
         (6, "凌晨"), (9, "早上"), (11, "上午"), (13, "中午"), (18, "下午"), (24, "晚上"),
@@ -367,7 +380,8 @@ class OpenDesignClient:
                 return fallback
             self.log.recovered(action)
             record_provider_status(pkey, "可用")
-            used_model = Model(id=f"{action}/{model_id}", multiplier=1) if is_custom else model
+            custom_mult = _estimate_custom_multiplier(action, model_id) if is_custom else model.multiplier
+            used_model = Model(id=f"{action}/{model_id}", multiplier=custom_mult) if is_custom else model
             usage = payload.get("usage")
             if usage is None:
                 self.log.error_once("opendesign_usage", "response omitted token usage")
@@ -376,7 +390,7 @@ class OpenDesignClient:
                     await asyncio.to_thread(
                         self.budget.record_usage, tier, task_type,
                         usage["prompt_tokens"], usage["completion_tokens"], model=used_model,
-                        credits_per_1k=0 if is_custom else settings.budget.credits_per_1k_weighted_tokens,
+                        credits_per_1k=settings.budget.credits_per_1k_weighted_tokens,
                     )
                 except (KeyError, TypeError, ValueError):
                     self.log.error_once("opendesign_usage", "invalid token usage")

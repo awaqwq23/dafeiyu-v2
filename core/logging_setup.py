@@ -59,6 +59,23 @@ class DeduplicatingErrorFilter(logging.Filter):
         return True
 
 
+class QuietPollingAccessFilter(logging.Filter):
+    """Suppress high-frequency 200/204 polling access logs while keeping failures."""
+
+    _PATHS = (
+        "/health",
+        "/api/v1/bridge/heartbeat",
+        "/api/v1/outbox/pending",
+        "/api/v1/console/events",
+    )
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        if any(p in msg for p in self._PATHS) and (" 200" in msg or " 204" in msg or '" 200' in msg or '" 204' in msg):
+            return False
+        return True
+
+
 def setup_logging() -> None:
     logger = logging.getLogger("core")
     if not logger.handlers:
@@ -70,6 +87,9 @@ def setup_logging() -> None:
             handler.addFilter(DeduplicatingErrorFilter())
     logger.setLevel(logging.INFO)
     logger.propagate = False
+    access = logging.getLogger("uvicorn.access")
+    if not any(isinstance(item, QuietPollingAccessFilter) for item in access.filters):
+        access.addFilter(QuietPollingAccessFilter())
 
 
 class EventLogger:

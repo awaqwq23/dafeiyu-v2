@@ -362,3 +362,33 @@ def test_owner_alerts_and_new_console_panels(tmp_path):
         assert db.get("outbox", item_id)["status"] == "pending"
         assert client.post("/api/v1/console/muted_groups/999/unmute").json()["ok"] is True
         assert client.post("/api/v1/console/agent/unbind").json()["ok"] is True
+
+
+def test_polling_log_filter_credit_estimation_and_balance_alert(config, db, monkeypatch):
+    import logging
+    from core.life_loop import LifeLoop
+    from core.llm import _estimate_custom_multiplier
+    from core.logging_setup import QuietPollingAccessFilter
+
+    filt = QuietPollingAccessFilter()
+    rec_ok = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '127.0.0.1:1 - "GET /health HTTP/1.1" 200 OK', (), None)
+    rec_hb = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '172.18.0.2:1 - "POST /api/v1/bridge/heartbeat HTTP/1.1" 200', (), None)
+    rec_err = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '127.0.0.1:1 - "GET /health HTTP/1.1" 500 Internal', (), None)
+    assert filt.filter(rec_ok) is False
+    assert filt.filter(rec_hb) is False
+    assert filt.filter(rec_err) is True
+
+    assert _estimate_custom_multiplier("api.deepseek.com", "deepseek-v4-pro") == 1.0
+    assert _estimate_custom_multiplier("api.deepseek.com", "deepseek-flash") == 0.5
+
+    config.save_config({"owner": {"qq_id": "owner"}, "life_loop": {"timezone": "Asia/Shanghai"}})
+
+    async def fake_quotas(cfg, database, force=False):
+        return {"deepseek": "余额 ¥3.20"}
+
+    import core.model_catalog as mc
+    monkeypatch.setattr(mc, "fetch_provider_quotas", fake_quotas)
+    loop = LifeLoop(config, db, BudgetGovernor(config, db))
+    assert asyncio.run(loop.check_deepseek_balance_alert()) is True
+    assert asyncio.run(loop.check_deepseek_balance_alert()) is False  # deduped within 6h
+    assert db.list_rows("activity_feed", event_type="balance_alert")

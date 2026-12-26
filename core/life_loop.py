@@ -150,6 +150,7 @@ class LifeLoop:
                 await self.proactive_friend_chat(now)
             if awake:
                 await asyncio.to_thread(self.check_and_alert_owner, now)
+                await self.check_deepseek_balance_alert(now)
             if awake and self.browse_callback:
                 await self._browse_if_due(now, settings.browse_interval_minutes)
             if self.llm:
@@ -552,6 +553,49 @@ class LifeLoop:
                 title="推送异常提醒", detail=" / ".join(lines), level="warning", created_at=now,
             )
         return True
+
+    async def check_deepseek_balance_alert(self, now=None, *, threshold_cny: float = 5.0) -> bool:
+        owner_qq = str(self.config.settings.owner.qq_id or "").strip()
+        if not owner_qq:
+            return False
+        now = (now or self.clock()).astimezone(resolve_timezone(self.config.settings.life_loop.timezone))
+        now_utc = now.astimezone(UTC)
+        state = dict(self.db.get_state("deepseek_balance_alert_state") or {})
+        last_check = str(state.get("last_checked_at") or "")
+        if last_check:
+            try:
+                if now_utc - datetime.fromisoformat(last_check.replace("Z", "+00:00")) < timedelta(hours=6):
+                    return False
+            except ValueError:
+                pass
+        from .model_catalog import fetch_provider_quotas
+        quotas = await fetch_provider_quotas(self.config, self.db, force=True)
+        raw_bal = str(quotas.get("deepseek") or "")
+        m = re.search(r"([0-9]+(?:\.[0-9]+)?)", raw_bal)
+        state["last_checked_at"] = timestamp(now_utc)
+        state["last_balance"] = raw_bal
+        if not m:
+            self.db.set_state("deepseek_balance_alert_state", state)
+            return False
+        bal = float(m.group(1))
+        if bal < threshold_cny and state.get("alerted_below") != f"{threshold_cny}:{round(bal, 1)}":
+            state["alerted_below"] = f"{threshold_cny}:{round(bal, 1)}"
+            with self.db.transaction():
+                self.db.insert(
+                    "outbox", platform="qq", target_id=owner_qq, session_type="private",
+                    bubbles_json=[f"【余额提醒】DeepSeek 官方余额已低至 {raw_bal}（低于 ¥{threshold_cny:.0f}），记得及时充值。"],
+                    reason="console_notify", created_at=now,
+                )
+                self.db.set_state("deepseek_balance_alert_state", state)
+                self.db.insert(
+                    "activity_feed", platform="deepseek", event_type="balance_alert",
+                    title="DeepSeek 余额偏低", detail=raw_bal, level="warning", created_at=now,
+                )
+            return True
+        if bal >= threshold_cny:
+            state.pop("alerted_below", None)
+        self.db.set_state("deepseek_balance_alert_state", state)
+        return False
 
     async def run_due_daily_routines(self, now=None, *, catchup_all_unrun: bool = False) -> int:
         settings = self.config.settings
