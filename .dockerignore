@@ -1,0 +1,6 @@
+data/
+.env
+.dependency-updater/
+.pytest_cache/
+**/__pycache__/
+docker/neronet/vendor/

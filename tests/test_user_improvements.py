@@ -1,0 +1,204 @@
+import asyncio
+import base64
+import json
+import time
+from unittest.mock import AsyncMock
+
+import httpx
+from fastapi.testclient import TestClient
+
+from bridges.astrbot_plugin.main import is_mute_send_error
+from core.app import create_app
+from core.brain import Brain, IncomingMessage
+from core.llm import BudgetGovernor, OpenDesignClient, _HOST_COOLDOWNS, _HTTP_402_COOLDOWNS
+from core.model_catalog import build_chat_model_catalog, format_model_menu
+from core.sticker_guard import classify_sticker_text, infer_reply_categories, screen_text_for_sticker
+from test_core import config, db
+
+
+def test_google_cli_and_gpt63_priority_order(config, db):
+    acc = config.data_dir / "accounts"
+    acc.mkdir(parents=True, exist_ok=True)
+    (acc / "secrets.json").write_text(json.dumps({
+        "DEEPSEEK_API_KEY": "sk-ds-test",
+        "WHU_DI_API_KEY": "sk-whu-test",
+        "opendesign": {"api_key": "sk-od-test"},
+    }), encoding="utf-8")
+    config.save_config({
+        "agent_bridge": {
+            "enabled": True,
+            "google_cli_first": True,
+            "google_cli_model": "Gemini Hydrogen (Low)",
+            "codex_fallback_model": "gpt-6.3-astra",
+            "codex_fallback_effort": "low",
+        },
+        "opendesign": {
+            "route_providers": {
+                "chat": [
+                    {"enabled": True, "base_url": "https://di.whu.edu.cn/api/v3", "api_key_env": "WHU_DI_API_KEY", "model": "kimi-k3.1-pro-highspeed"},
+                    {"enabled": True, "base_url": "https://api.deepseek.com/v1", "api_key_env": "DEEPSEEK_API_KEY", "model": "deepseek-flash"},
+                ],
+            },
+        },
+    })
+    catalog = build_chat_model_catalog(config)
+    ids = [m.id for m in catalog]
+    assert ids.index("agy:Gemini Hydrogen (Low)") < ids.index("deepseek:deepseek-flash")
+    assert ids.index("deepseek:deepseek-flash") < ids.index("codex:gpt-6.3-astra-low")
+    menu = format_model_menu(config, db, {"agy": "周剩84%", "deepseek": "余额 ¥10", "codex": "5h剩90%"})
+    assert "gpt-6.3-astra（轻度）" in menu
+    assert "周剩84%" in menu
+
+    # 1. Google CLI succeeds -> called first, HTTP skipped, usage tokens recorded
+    _HOST_COOLDOWNS.clear()
+    _HTTP_402_COOLDOWNS.clear()
+    calls = []
+    bridge = AsyncMock()
+    bridge.enabled = True
+    bridge._request = AsyncMock(return_value={
+        "ok": True,
+        "provider": "agy",
+        "content": "谷歌回复",
+        "usage": {"input_tokens": 1234, "output_tokens": 56},
+    })
+
+    def ok_http(req: httpx.Request) -> httpx.Response:
+        calls.append(req.url.host)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "DS回复"}}], "usage": {"prompt_tokens": 5, "completion_tokens": 3}})
+
+    client = OpenDesignClient(config, BudgetGovernor(config, db), transport=httpx.MockTransport(ok_http), agent_bridge=bridge)
+    assert asyncio.run(client.complete([{"role": "user", "content": "hi"}], "t2_chat", task_type="chat")) == "谷歌回复"
+    assert calls == []
+    assert bridge._request.await_args.kwargs["json"]["provider"] == "agy"
+    ledger = db.query("SELECT model, prompt_tokens, completion_tokens FROM budget_ledger ORDER BY id DESC LIMIT 1")
+    assert ledger[0]["model"].startswith("agy/")
+    assert ledger[0]["prompt_tokens"] == 1234 and ledger[0]["completion_tokens"] == 56
+    asyncio.run(client.aclose())
+
+    # 2. Google CLI fails -> DeepSeek tried BEFORE kimi/opendesign
+    _HOST_COOLDOWNS.clear()
+    calls.clear()
+    bridge._request = AsyncMock(return_value={"ok": False, "error": "quota"})
+    client2 = OpenDesignClient(config, BudgetGovernor(config, db), transport=httpx.MockTransport(ok_http), agent_bridge=bridge)
+    assert asyncio.run(client2.complete([{"role": "user", "content": "hi"}], "t2_chat", task_type="chat")) == "DS回复"
+    assert calls == ["api.deepseek.com"]
+    asyncio.run(client2.aclose())
+
+    # 3. Google CLI and DeepSeek both fail -> gpt-6.3-astra (low) tried BEFORE non-deepseek kimi!
+    _HOST_COOLDOWNS.clear()
+    calls.clear()
+    seen_codex = {}
+
+    async def mock_req(method, path, **kwargs):
+        body = kwargs.get("json") or {}
+        if body.get("provider") == "agy":
+            return {"ok": False, "error": "down"}
+        seen_codex.update(body)
+        return {"ok": True, "provider": "codex", "content": "6.3轻度回复"}
+
+    seen_models = []
+
+    def fail_ds(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        calls.append(req.url.host)
+        seen_models.append(body.get("model", ""))
+        return httpx.Response(500, json={"error": "boom"})
+
+    bridge._request = AsyncMock(side_effect=mock_req)
+    client3 = OpenDesignClient(config, BudgetGovernor(config, db), transport=httpx.MockTransport(fail_ds), agent_bridge=bridge)
+    assert asyncio.run(client3.complete([{"role": "user", "content": "hi"}], "t2_chat", task_type="chat")) == "6.3轻度回复"
+    assert seen_codex.get("model") == "gpt-6.3-astra"
+    assert seen_codex.get("effort") == "low"
+    assert "api.deepseek.com" in calls
+    assert all("deepseek" in m.lower() for m in seen_models)
+    assert not any("kimi" in m.lower() for m in seen_models)
+    asyncio.run(client3.aclose())
+
+
+def test_muted_group_is_ignored_and_not_logged(config, db):
+    db.set_state("muted_groups", {"123456": {"until": time.time() + 600, "reason": "group_ban"}})
+    llm = AsyncMock(spec=OpenDesignClient)
+    brain = Brain(config, db, llm, BudgetGovernor(config, db))
+    res = asyncio.run(brain.handle_incoming_message(
+        IncomingMessage("qq", "123456", "820288706", "在吗", session_type="group", mentioned=True),
+    ))
+    assert not res["should_reply"]
+    assert res["facet"] == "muted"
+    assert db.query("SELECT * FROM messages WHERE session_id='123456'") == []
+    llm.complete.assert_not_awaited()
+    assert is_mute_send_error(RuntimeError("ActionFailed retcode=120: 你已被禁言"))
+    assert not is_mute_send_error(RuntimeError("network timeout"))
+
+
+def test_muted_group_api_and_outbox_filtering(tmp_path):
+    app = create_app(data_dir=tmp_path / "data", start_loop=False)
+    with TestClient(app) as client:
+        r = client.post("/api/v1/bridge/group_mute", json={
+            "platform": "qq", "group_id": "555666", "muted": True, "until": time.time() + 600, "reason": "group_ban",
+        })
+        assert r.status_code == 200 and r.json()["ok"] is True
+        g = client.get("/api/v1/bridge/muted_groups")
+        assert "555666" in g.json()["muted_groups"]
+        r2 = client.post("/api/v1/bridge/group_mute", json={
+            "platform": "qq", "group_id": "555666", "muted": False,
+        })
+        assert r2.status_code == 200 and "555666" not in r2.json()["muted_groups"]
+
+
+def test_http_402_triggers_cooldown(config, db):
+    acc = config.data_dir / "accounts"
+    acc.mkdir(parents=True, exist_ok=True)
+    (acc / "secrets.json").write_text(json.dumps({"WHU_DI_API_KEY": "sk-whu-test"}), encoding="utf-8")
+    config.save_config({
+        "agent_bridge": {"enabled": False},
+        "opendesign": {
+            "route_providers": {
+                "vision": [
+                    {"enabled": True, "base_url": "https://di.whu.edu.cn/api/v3", "api_key_env": "WHU_DI_API_KEY", "model": "deepseek-v4.1-flash-1017"},
+                ],
+            },
+        },
+    })
+    _HTTP_402_COOLDOWNS.clear()
+    hits = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        hits.append(req.url.host)
+        return httpx.Response(402, json={"error": {"message": "insufficient credits"}})
+
+    client = OpenDesignClient(config, BudgetGovernor(config, db), transport=httpx.MockTransport(handler))
+    asyncio.run(client.complete([{"role": "user", "content": "hi"}], "t3_vision", images=["data:image/png;base64,AA=="]))
+    assert hits == ["di.whu.edu.cn"]
+    asyncio.run(client.complete([{"role": "user", "content": "hi"}], "t3_vision", images=["data:image/png;base64,AA=="]))
+    assert hits == ["di.whu.edu.cn"]  # skipped second time due to 6h 402 cooldown
+    _HTTP_402_COOLDOWNS.clear()
+    asyncio.run(client.aclose())
+
+
+def test_sticker_screening_classification_and_import_gate(tmp_path):
+    ok, reasons = screen_text_for_sticker("计算机学院2027届本科毕业论文通知 联系电话13812345678")
+    assert not ok and any(r.startswith("privacy:") for r in reasons)
+
+    ok_heavy, reasons_heavy = screen_text_for_sticker("很长的一段文字" * 12)
+    assert not ok_heavy and "text_heavy" in reasons_heavy
+
+    ok_clean, _ = screen_text_for_sticker("开心好耶")
+    assert ok_clean
+    assert classify_sticker_text("好耶 笑死") == "happy"
+    assert infer_reply_categories("抱抱你别难过", facet="genuine_comfort") == ()
+    assert "happy" in infer_reply_categories("好耶今天太开心了", facet="lazy_daily")
+
+    # Import endpoint rejects privacy/text-heavy sticker and accepts clean classified sticker
+    fake_png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32).decode("ascii")
+    app = create_app(data_dir=tmp_path / "data", start_loop=False)
+    with TestClient(app) as client:
+        rej = client.post("/api/v1/console/stickers/import", json={
+            "name": "隐私截图", "image_base64": fake_png,
+            "ocr_text": "身份证号 110101200001011234 手机号 13800138000",
+        })
+        assert rej.status_code == 200 and rej.json()["rejected"] is True
+        acc = client.post("/api/v1/console/stickers/import", json={
+            "name": "开心猫", "image_base64": fake_png, "ocr_text": "好耶开心",
+        })
+        assert acc.status_code == 200 and acc.json()["ok"] is True
+        assert acc.json()["category"] == "happy"

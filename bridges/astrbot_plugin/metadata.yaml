@@ -1,0 +1,8 @@
+name: astrbot_plugin_dafeiyu
+display_name: Dafeiyu QQ Bridge
+desc: Connects QQ conversations and scheduled messages to Dafeiyu Core.
+version: v0.1.0
+author: Dafeiyu
+astrbot_version: ">=4.29.0"
+support_platforms:
+  - aiocqhttp

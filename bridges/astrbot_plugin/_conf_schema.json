@@ -1,0 +1,12 @@
+{
+  "core_url": {"type": "string", "description": "Dafeiyu Core base URL", "default": "http://127.0.0.1:8765"},
+  "core_token": {"type": "string", "description": "Dafeiyu Core API token", "default": ""},
+  "platform_id": {"type": "string", "description": "AstrBot QQ adapter ID", "default": "aiocqhttp"},
+  "private_window": {"type": "float", "description": "Private message debounce seconds", "default": 5.5},
+  "group_window": {"type": "float", "description": "Group message debounce seconds", "default": 6.5},
+  "max_wait": {"type": "float", "description": "Maximum burst wait in seconds", "default": 15.0},
+  "poll_interval": {"type": "float", "description": "Outbox and heartbeat interval in seconds", "default": 5.0},
+  "min_global_interval_sec": {"type": "float", "description": "Minimum gap between QQ sends, including daily tasks and greetings (at least 10 seconds)", "default": 10.0},
+  "jitter_max_sec": {"type": "float", "description": "Maximum extra delay after the minimum send interval, in seconds", "default": 4.0},
+  "sticker_dir": {"type": "string", "description": "Shared sticker directory visible to AstrBot", "default": "/app/data/stickers"}
+}

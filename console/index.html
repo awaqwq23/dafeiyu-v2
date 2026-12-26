@@ -1,0 +1,938 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>大肥鱼 V2.1 控制台</title>
+<style>
+:root{color-scheme:dark;font:15px/1.55 system-ui,"Microsoft YaHei",sans-serif;background:#101424;color:#edf0ff;--dim:#acb6d1;--line:#343d59;--panel:#1a2238df;--accent:#aea8ff}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at top,#29254c,transparent 70%);min-height:100vh}
+header,main{max-width:1200px;margin:auto;padding:1rem clamp(1rem,4vw,3rem)}
+header{padding-top:2rem}h1{margin:0;font-size:clamp(1.4rem,4vw,2.2rem)}h2{font-size:1.25rem;margin:0 0 .8rem}h3{font-size:1.08rem;margin:0 0 .55rem}
+p{margin:.5rem 0}.muted,small{color:var(--dim)}.warn{color:#ffb7a3}.good{color:#98ecd0}
+.row,nav,form{display:flex;align-items:center;gap:.65rem;flex-wrap:wrap}.toolbar{margin-top:.85rem}nav{border-bottom:1px solid var(--line);padding-bottom:.7rem;margin-bottom:1rem}
+table{width:100%;border-collapse:collapse;text-align:left}th,td{padding:.65rem;vertical-align:top;border-bottom:1px solid var(--line)}.table-wrap{overflow:auto}article.card{backdrop-filter:blur(14px)}
+button,input,textarea,select{font:inherit;color:inherit;border:1px solid var(--line);border-radius:.55rem;background:#141a2d;padding:.48rem .7rem;max-width:100%}
+button{cursor:pointer}button:hover,button[aria-current="page"],.primary{background:#3b346b;border-color:#8b80eb}button:disabled{opacity:.55;cursor:wait}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+label{display:grid;gap:.25rem}.wide{flex:1 1 13rem}textarea{width:100%;resize:vertical}a{color:#c6c0ff}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:.85rem}.card,dialog{background:var(--panel);border:1px solid var(--line);border-radius:.9rem;padding:1rem;box-shadow:0 8px 26px #090d1a42;overflow-wrap:anywhere}
+.stack{display:grid;gap:.9rem}.badge{display:inline-block;border:1px solid var(--line);border-radius:99px;padding:.22rem .7rem;background:#232a46}
+.list{list-style:none;margin:.5rem 0 0;padding:0}.list li{padding:.6rem 0;border-bottom:1px solid var(--line)}.list li:last-child{border:0}
+.meter{position:relative;margin:.65rem 0;height:12px;background:#101527;border-radius:10px;overflow:hidden}.zone,.fill{position:absolute;height:100%;top:0}.zone{left:33.333%;width:33.333%;background:#2d5d59}.fill{left:0;background:#a69affaa}
+.thread{display:grid;gap:.5rem;max-height:24rem;overflow:auto;margin:.75rem 0}.bubble{margin:0;padding:.55rem .8rem;border-radius:.85rem;background:#293553;width:fit-content;max-width:88%;white-space:pre-wrap}.mine{justify-self:end;background:#423676}
+dialog{color:inherit;width:min(94vw,450px);max-height:90vh;overflow:auto}dialog::backdrop{background:#050816be}#qr-image{width:230px;max-width:100%;height:auto;background:white;margin:.75rem auto;display:block}#qr-image[hidden],[hidden]{display:none}.output{white-space:pre-wrap}.feedback:empty{display:none}
+</style>
+</head>
+<body>
+<header>
+<h1>大肥鱼 V2.1 控制台</h1>
+<p><span id="status" class="badge" aria-live="polite">等待生命状态</span></p>
+<div class="row toolbar">
+<label class="wide">Auth Token<input id="token" type="password" autocomplete="off" placeholder="X-Dafeiyu-Token（可选）"></label>
+<button id="refresh">刷新</button><button id="silent" disabled>一键静默</button><button id="backup">立即备份</button>
+</div>
+<p id="feedback" class="feedback" role="status"></p>
+</header>
+<main>
+<nav aria-label="控制台导航">
+<button data-tab="overview" aria-current="page">总览与时间轴</button>
+<button data-tab="diaries">日记本</button>
+<button data-tab="publishing">已发记录与拟稿审批</button>
+<button data-tab="accounts">账号登录与状态</button>
+<button data-tab="command">指挥台、早晚安与每日任务</button>
+<button data-tab="memory">记忆、进化与表情包</button>
+</nav>
+<section id="overview" class="stack" aria-label="总览与时间轴">
+<div class="grid">
+<article class="card"><h2>生命状态与作息</h2><div id="life" class="muted">等待状态</div></article>
+<article class="card"><h2>聊天模型与额度</h2><div id="chat-model-bar" class="row toolbar"></div><div id="budget" class="muted">等待额度统计</div><h3>模型调用顺序</h3><ul id="routing" class="list"></ul></article>
+</div>
+<article class="card"><h2>根进程与子服务</h2><p id="root" class="muted">等待根进程状态</p><div id="limits" class="row toolbar"></div><div id="services" class="grid toolbar"></div></article>
+<article class="card"><div class="row"><h2>今日生活时间轴</h2><button id="feed-refresh">刷新时间轴</button><small id="stream"></small></div><ul id="feed" class="list"></ul></article>
+</section>
+<section id="diaries" class="stack" aria-label="日记本" hidden>
+<article class="card"><div class="row"><h2 class="wide">日记本</h2><button id="diary-write" class="primary">立刻写今天日记</button></div><ul id="diary-list" class="list"></ul></article>
+</section>
+<section id="publishing" class="stack" aria-label="已发记录与拟稿审批" hidden>
+<article class="card"><h2>平台评论与 QQ 空间开关</h2><div id="permissions" class="row"></div></article>
+<article class="card stack"><h2>读帖与评论审批</h2>
+<div id="browse-actions" class="row"></div><p id="browse-status" role="status"></p>
+<ul id="browse-items" class="list"></ul><ul id="draft-list" class="list"></ul></article>
+<article class="card"><h2>原创动态计划与回执</h2><div id="original-posts" class="grid"></div></article>
+<article class="card"><h2>快速发一条 QQ 空间</h2>
+<form id="qzone-form"><label class="wide">内容<textarea name="content" required></textarea></label>
+<label>查看权限<select name="ugc_right"><option value="64">仅自己可见</option><option value="4">好友可见</option></select></label>
+<label class="row"><input type="checkbox" name="publish_now">自动模式下立即入队</label><button class="primary">提交</button></form></article>
+<article class="card"><h2>回复 QQ 空间评论</h2>
+<form id="qzone-reply-form"><label>自己空间的说说 ID<input name="tid" required pattern="[A-Za-z0-9_\-]{1,128}"></label>
+<label>原评论 ID<input name="comment_id" required inputmode="numeric" pattern="[0-9]+"></label>
+<button type="button" id="qzone-read-comments">读取原评论</button><ul id="qzone-comments" class="list"></ul>
+<label class="wide">回复内容<textarea name="content" required></textarea></label>
+<button class="primary">保存回复草稿</button></form></article>
+<article class="card"><h2>已发内容记录</h2><p id="sent-empty" class="muted"></p>
+<div class="table-wrap"><table aria-label="外发记录"><thead><tr><th>最近时间</th><th>平台 / 对象</th><th>内容</th><th>状态</th></tr></thead><tbody id="sent-list"></tbody></table></div></article>
+</section>
+<section id="accounts" class="stack" aria-label="账号登录与状态" hidden>
+<div class="row"><button id="account-check" class="primary">一键检测全部账号</button><button id="qr-start">B站扫码登录</button><button data-service="neronet">重启 NeroNet</button><button data-service="astrbot">重启 AstrBot</button><button id="login-end">结束登录并恢复 2 GB 上限</button></div>
+<small id="account-auto-refresh" class="muted">后台每 5 分钟检测账号，页面每 15 秒刷新状态。</small>
+<div id="account-cards" class="grid"></div>
+</section>
+<section id="command" class="stack" aria-label="指挥台、早晚安与每日任务" hidden>
+<div class="grid">
+<article class="card"><h2>主人指令</h2>
+<form id="command-form"><label class="wide">指令<textarea name="command" required rows="3" placeholder="查资料、搜 GitHub 或看帖子"></textarea></label><label>平台<select name="platform" class="platforms"></select></label><label class="wide">URL<input name="url" type="url"></label><button class="primary">下发指令</button></form>
+<p id="command-result" class="output" role="status"></p></article>
+<article class="card"><h2>在线聊天体验</h2><small>使用已配置的主人 QQ。消息会进入 Core 的对话记录。</small>
+<div id="chat-log" class="thread" aria-live="polite"></div><p id="facet" class="muted" role="status"></p>
+<form id="chat-form"><label>主人 QQ<input name="sender_id" inputmode="numeric" pattern="[0-9]+" required></label><label class="wide">消息<input name="content" required></label><button class="primary">发送</button></form></article>
+</div>
+<article class="card"><h2>早安与晚安</h2>
+<small>下方设置计划时间。按北京时间，早安仅在 06:00 至 12:00 前发送，晚安仅在 20:00 至次日 02:00 前发送。错过时段会跳过。</small>
+<form id="greetings-form"><label class="row"><input type="checkbox" name="enabled">启用早晚安</label>
+<label>早安开始<input type="time" name="morning_start" required></label><label>早安结束<input type="time" name="morning_end" required></label>
+<label>晚安开始<input type="time" name="night_start" required></label><label>晚安结束<input type="time" name="night_end" required></label>
+<label>抽选好友数<input type="number" name="sample_friend_count" min="0" step="1" required></label><button class="primary">保存</button></form>
+<div class="row toolbar"><button data-greeting="morning">试发早安</button><button data-greeting="night">试发晚安</button><output id="greeting-preview"></output></div></article>
+<article class="card"><h2>每日特别任务</h2>
+<form id="routine-form"><label>任务名<input name="name" required></label><label>类型<input name="kind" value="custom" required></label>
+<label>执行时间<input type="time" name="schedule_time" required></label><label>目标平台<select name="target_platform"><option value="qq">QQ</option><option value="qzone">QQ 空间</option></select></label>
+<label class="wide">提示词<textarea name="prompt" required></textarea></label><button class="primary">新增任务</button></form>
+<ul id="routine-list" class="list"></ul></article>
+<article class="card"><h2>手动操作</h2>
+<div class="row toolbar"><button data-control="browse">立即冲浪</button><button data-control="reflect">立即反思</button><button data-control="reload">重载配置</button></div></article>
+<article class="card"><h2>定时提醒</h2>
+<form id="reminder-form"><label class="wide">提醒内容<input name="content" required></label><label>目标 QQ 或群号<input name="target_entity_id" inputmode="numeric" pattern="[0-9]+" required></label><label>会话<select name="session_type"><option value="private">私聊</option><option value="group">群聊</option></select></label><label>首次提醒（浏览器时区）<input name="next_run_at" type="datetime-local" required></label><label>重复规则<input name="cron_or_once" value="once" required></label><button class="primary">新增提醒</button></form><ul id="reminders" class="list"></ul></article>
+</section>
+<section id="memory" class="stack" aria-label="记忆与自我进化" hidden>
+<article class="card"><h2>统一经历检索</h2><form id="search"><label class="wide">关键词<input name="q" type="search"></label><label>来源<select name="source" class="platforms"></select></label><button class="primary">检索</button></form><ul id="episodes" class="list"></ul></article>
+<div class="grid"><article class="card"><h2>人物关系画像</h2><ul id="relations" class="list"></ul></article>
+<article class="card"><h2>主人补充记忆</h2><form id="note"><label class="wide">标题<input name="title"></label><label class="wide">记忆内容<textarea name="summary" required></textarea></label><button class="primary">保存记忆</button></form></article></div>
+<article class="card"><h2>新学语料与梗审核池</h2><ul id="pending" class="list"></ul></article>
+<article class="card"><div class="row"><h2 class="wide">表情包库</h2><button id="sticker-autotag">用 glm-5.3-flash 自动识图打标</button></div><ul id="sticker-list" class="list"></ul></article>
+</section>
+</main>
+<dialog id="qr">
+<form method="dialog" class="row"><h2 class="wide">B站官方扫码登录</h2><button>关闭</button></form>
+<p id="qr-status" role="status">正在获取二维码…</p>
+<img id="qr-image" width="230" height="230" alt="使用哔哩哔哩手机 App 扫描的登录二维码" referrerpolicy="no-referrer" hidden>
+<label>扫码链接<input id="qr-link" readonly></label><button id="qr-copy" class="toolbar">复制扫码链接</button>
+</dialog>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const consoleAPI = "/api/v1/console";
+const labels = {opendesign:"OpenDesign",qq:"QQ / NeroNet",qzone:"QQ 空间",bilibili:"B站",xiaoheihe:"小黑盒",tieba:"贴吧",web:"网页",legacy:"旧版记忆",owner:"主人补充",diary:"日记",core:"Core",neronet:"NeroNet",astrbot:"AstrBot"};
+const platforms = ["qq","bilibili","xiaoheihe","tieba","web"];
+const accountNames = ["opendesign",...platforms.slice(0,4)];
+const serviceNames = ["core","neronet","astrbot"];
+const words = {awake:"清醒",sleeping:"睡眠",relaxed:"放松",tired:"疲惫",sleepy:"困倦",running:"运行中",disabled:"未托管",stopped:"已停止",starting:"启动中",backoff:"等待重启"};
+const facets = {troll_banter:"串子吐槽面",sharp_weird:"语出惊人面",genuine_comfort:"走心安慰面",lazy_daily:"懒散日常面",reliable_partner:"靠谱搭档面"};
+const modes = {off:"关闭",read_only:"只读",draft_only:"仅拟稿",auto:"自动"};
+const array = value => Array.isArray(value) ? value.filter(item => item != null) : [];
+const value = (item, fallback = "—") => item == null || item === "" ? fallback : String(item);
+const fields = form => Object.fromEntries([...new FormData(form)].map(([key,text]) => [key,text.trim()]).filter(([,text]) => text));
+const wait = ms => new Promise(resolve => setTimeout(resolve,ms));
+let tab = "overview", quiet, overview = {}, services = {}, accounts = {}, supervisor = {};
+let stream, feed = new Map(), feedRequest = 0, qrSession = 0, qrTimer, snapshotTimer;
+let overviewRequest = 0, memoryRequest = 0;
+
+function node(tag, text, cls) {
+  const item = document.createElement(tag);
+  if (text != null) item.textContent = text;
+  if (cls) item.className = cls;
+  return item;
+}
+function message(text, error = false) {
+  $("feedback").textContent = text;
+  $("feedback").className = "feedback " + (error ? "warn" : "good");
+}
+function date(value) {
+  if (!value) return "—";
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? String(value) : parsed.toLocaleString("zh-CN",{hour12:false});
+}
+function webUrl(raw) {
+  try {
+    const url = new URL(raw);
+    if (["http:","https:"].includes(url.protocol) && !url.username && !url.password) return url.href;
+  } catch {}
+  return "";
+}
+function link(text, raw) {
+  const a = node("a",text);
+  a.href = webUrl(raw);
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  return a;
+}
+function action(text, work) {
+  const button = node("button",text);
+  button.type = "button";
+  button.addEventListener("click", () => run(button,work));
+  return button;
+}
+async function run(button, work) {
+  if (button) button.disabled = true;
+  try { await work(); }
+  catch (error) { message(error.message || "操作失败",true); }
+  finally { if (button) button.disabled = button === $("silent") && quiet == null; }
+}
+function submit(form, work) {
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    run(form.querySelector("button"), () => work(fields(form)));
+  });
+}
+function rows(id, data, empty, render) {
+  const items = array(data);
+  $(id).replaceChildren(...(items.length ? items.map(item => {
+    const li = node("li");
+    render(li,item);
+    return li;
+  }) : [node("li",empty,"muted")]));
+}
+function explanatoryError(data) {
+  const info = data?.error || data?.detail || data?.message;
+  return typeof info === "string" ? info : array(info).map(item => item.msg).filter(Boolean).join("；");
+}
+async function api(path, method = "GET", body) {
+  if (location.protocol === "file:") throw new Error("请从 Core 服务打开控制台（Docker 控制台 http://127.0.0.1:18765，直接运行 Core 时用 http://127.0.0.1:8765）。");
+  const headers = {Accept:"application/json"};
+  if ($("token").value.trim()) headers["X-Dafeiyu-Token"] = $("token").value.trim();
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  let response;
+  try {
+    response = await fetch(path.startsWith("/api/") ? path : consoleAPI + path,
+      {method,headers,body:body === undefined ? undefined : JSON.stringify(body),cache:"no-store",redirect:"error"});
+  } catch {
+    throw new Error("连接 Core 失败，请检查服务是否已启动。");
+  }
+  if (response.status === 204) return {};
+  const data = await response.json().catch(() => null);
+  if ([401,403].includes(response.status)) throw new Error("访问被拒绝，请检查 Auth Token。");
+  if (response.status === 404 || response.status === 405) throw new Error("当前 Core 未提供此接口（" + path.split("?")[0] + "）。");
+  if (!response.ok || data?.ok === false) throw new Error(explanatoryError(data) || "请求失败（HTTP " + response.status + "）。");
+  if (data == null) throw new Error("Core 未返回 JSON 数据，请检查服务地址。");
+  return data;
+}
+const post = (path, payload = {}) => api(path,"POST",payload);
+
+function renderOverview() {
+  const life = overview.life || overview.state || overview;
+  const budget = overview.budget || {};
+  const usage = budget.usage || budget;
+  const limits = budget.limits || budget;
+  const schedule = life.sleep_schedule || overview.sleep_schedule || {};
+  const phase = life.phase ?? life.life_state;
+  const mood = life.mood;
+  quiet = typeof life.silent === "boolean" ? life.silent :
+    typeof overview.silent === "boolean" ? overview.silent : undefined;
+  const energy = Number.isFinite(life.energy) ? Math.round(life.energy * 100) + "%" : "—";
+  const ram = overview.rss_mb ?? overview.memory_mb ?? life.rss_mb ?? services.core?.rss_mb;
+  $("status").textContent = [value(words[phase] || phase,"待连接"),value(words[mood] || mood),energy,
+    value(ram) + " MB RAM",quiet ? "静默" : ""].filter(Boolean).join(" · ");
+  $("silent").textContent = quiet ? "恢复活动" : "一键静默";
+  $("silent").disabled = quiet == null;
+  const interests = array(life.interest_slots ?? overview.interest_slots);
+  $("life").replaceChildren(node("p","状态 " + value(words[phase] || phase) + " · 心情 " + value(words[mood] || mood) + " · 精力 " + energy),
+    node("p","起床 " + date(schedule.wake_at)), node("p","入睡 " + date(schedule.sleep_at)),
+    node("p","兴趣槽 " + (interests.map(item => typeof item === "string" ? item : item.topic || item.name).filter(Boolean).join("、") || "暂无")));
+  const today = usage.today ?? usage.today_credits;
+  const week = usage["7d"] ?? usage.week ?? usage.week_credits;
+  const quota = limits.weekly_quota_credits ?? 150000;
+  const capped = (number, max) => Number.isFinite(Number(number)) && max > 0 ? Math.min(100,Math.max(0,100 * Number(number) / max)) : 0;
+  const meter = (number,max,weekly) => {
+    const rail = node("div",null,"meter");
+    rail.setAttribute("aria-hidden","true");
+    if (weekly) rail.append(node("span",null,"zone"));
+    const fill = node("span",null,"fill");
+    fill.style.width = capped(number,max) + "%";
+    rail.append(fill);
+    return rail;
+  };
+  const format = number => Number.isFinite(number) ? number.toLocaleString("zh-CN",{maximumFractionDigits:2}) : "—";
+  const mode = budget.budget_mode ?? budget.mode ?? overview.budget_mode;
+  const modeLabel = {normal:"正常",throttle:"降频",power_save:"省电陪伴"};
+  const dayLimit = limits.daily_hard_limit_credits ?? 14500;
+  $("budget").replaceChildren(node("p",mode ? value(modeLabel[mode],mode) + " · " + mode : "等待额度状态"),
+    node("p","今日 " + format(today) + " / " + format(dayLimit) + " credits"),meter(today,dayLimit,false),
+    node("p","本周 / 近 7 天 " + format(week) + " / " + format(quota) + " credits"),meter(week,quota,true),
+    node("small","绿色区间为周额度 1/3–2/3"));
+  rows("routing",Object.entries(overview.routing || {}),"等待路由配置",(li,[route,model]) => {
+    li.textContent = model.providers
+      ? (route === "chat" ? "文字聊天" : "后台文字任务") + " · " + model.providers.map(p => p.host + " / " + p.id).join(" → ")
+      : route + " · " + model.id + " · " + model.multiplier + "×";
+  });
+  refreshChatModels(false);
+  const pacing = overview.outbound_pacing;
+  const limit = overview.memory_limit_mb;
+  const memory = overview.login_memory_override ? "Web 登录 · 临时放宽内存上限" :
+    limit ? (limit === 2048 ? "2 GB" : limit + " MB") + " 内存上限配置" : "等待内存上限配置";
+  $("limits").replaceChildren(node("span",memory,"badge"),
+    node("span",pacing ? "全局节流配置 ≥" + pacing.min_global_interval_sec + " 秒 + 0–" + pacing.jitter_max_sec + " 秒抖动" : "等待节流配置","badge"));
+  if (overview.life?.next_browse_at) $("limits").append(node("span","下次社交阅读 " + date(overview.life.next_browse_at),"badge"));
+  if (overview.life?.next_social_write_at) $("limits").append(node("span","最早可外发 " + date(overview.life.next_social_write_at),"badge"));
+  $("root").textContent = supervisor.managed_by === "docker_compose"
+    ? "Docker Compose 托管 · 请在 Docker Desktop 查看或重启服务"
+    : supervisor.root_pid ? "根进程 PID " + supervisor.root_pid + " · 启动于 " + date(supervisor.started_at) : "暂无根进程快照";
+  for (const button of document.querySelectorAll("[data-service]")) {
+    button.hidden = supervisor.managed_by === "docker_compose";
+    button.disabled = !supervisor.root_pid || services[button.dataset.service]?.enabled === false;
+  }
+  $("login-end").hidden = !overview.login_memory_override_supported;
+  $("services").replaceChildren(...serviceNames.map(name => {
+    const info = services[name] || {};
+    const card = node("div",null,"card");
+    card.append(node("h3",labels[name]),node("p",value(words[info.status] || info.status,"暂无状态") +
+      " · PID " + value(info.pid)),node("p","重启 " + value(info.restarts) + " 次 · 内存 " + value(info.rss_mb) + " MB","muted"));
+    if (info.last_error) card.append(node("p",info.last_error,"warn"));
+    const restartButton = action("重启服务",() => restart(name));
+    restartButton.disabled = !supervisor.root_pid || info.enabled === false;
+    card.append(restartButton);
+    return card;
+  }));
+  for (const select of $("permissions").querySelectorAll("select")) {
+    const permission = overview.platforms?.[select.name];
+    if (document.activeElement !== select && !select.disabled) select.value = typeof permission === "string" ? permission : permission?.mode || "";
+  }
+}
+async function loadOverview() {
+  const request = ++overviewRequest;
+  const data = await api("/overview");
+  if (request !== overviewRequest) return;
+  overview = data;
+  supervisor = data.supervisor || {};
+  services = supervisor.services || {};
+  renderOverview();
+}
+async function control(name) {
+  const actions = {silent:"pause",backup:"backup_now",browse:"browse_now",reflect:"reflect_now",reload:"reload_config"};
+  await post("/control",{action:actions[name] || name});
+  message("已提交操作");
+  await loadOverview();
+}
+async function restart(name) {
+  await post("/supervisor/restart/" + name);
+  message("已请求重启 " + labels[name]);
+}
+
+function addFeed(items) {
+  for (const item of array(items)) {
+    if (item.title || item.event_type) feed.set(item.id ?? JSON.stringify(item),item);
+  }
+  const ordered = [...feed.entries()].sort(([,a],[,b]) =>
+    (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0) || (Number(b.id) || 0) - (Number(a.id) || 0)).slice(0,100);
+  feed = new Map(ordered);
+  rows("feed",ordered.map(([,item]) => item),"暂无今日动态，等待 Core 记录生活事件。",(li,item) => {
+    li.append(node("small",[date(item.created_at),labels[item.platform] || item.platform].filter(Boolean).join(" · ")),
+      node("p",value(item.title,item.event_type || "生活动态")),node("div",item.detail,"muted output"));
+  });
+}
+async function loadFeed() {
+  const request = ++feedRequest;
+  const data = await api("/feed?limit=50");
+  if (request === feedRequest) addFeed(data.items ?? data.feed ?? data.events ?? data);
+}
+function connectEvents() {
+  stream?.abort();
+  clearInterval(snapshotTimer);
+  if (location.protocol === "file:") return;
+  const controller = new AbortController();
+  stream = controller;
+  const headers = {Accept:"text/event-stream"};
+  const token = $("token").value.trim();
+  if (token) headers["X-Dafeiyu-Token"] = token;
+  let connected = false;
+  async function listen() {
+    while (!controller.signal.aborted) {
+      try {
+        const response = await fetch(consoleAPI + "/events",{headers,signal:controller.signal,cache:"no-store",redirect:"error"});
+        if (!response.ok || !response.body) throw new Error("SSE unavailable");
+        connected = true;
+        $("stream").textContent = "实时推送已连接";
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        try {
+          while (true) {
+            const {done,value} = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value,{stream:true});
+            const frames = buffer.split(/\r?\n\r?\n/);
+            buffer = frames.pop();
+            for (const frame of frames) {
+              const data = frame.split(/\r?\n/).find(line => line.startsWith("data:"));
+              if (!data) continue;
+              try {
+                addFeed([JSON.parse(data.slice(5))]);
+                loadOverview().catch(() => {});
+              } catch { /* Skip malformed events. */ }
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      } catch {
+        if (controller.signal.aborted) return;
+      }
+      connected = false;
+      if (controller.signal.aborted) return;
+      $("stream").textContent = "实时推送断开，等待重连";
+      await wait(3000);
+    }
+  }
+  listen();
+  snapshotTimer = setInterval(() => {
+    loadOverview().catch(() => {});
+    if (tab === "overview" && !connected) loadFeed().catch(() => {});
+    if (tab === "accounts") api("/accounts").catch(() => {});
+    if (tab === "publishing") loadOriginalPosts().catch(() => {});
+  },10000);
+}
+
+function renderAccounts() {
+  $("account-cards").replaceChildren(...accountNames.map(platform => {
+    const info = accounts[platform] || {};
+    const card = node("article",null,"card stack");
+    const status = info.logged_in ? (platform === "qq" ? "桥接在线" : "登录有效") :
+      info.mode === "off" ? "已停用" : info.circuit_breaker_tripped ? "需处理风控" :
+      !info.configured ? "待登录" : info.last_checked_at ? "登录待确认" : "已配置，待检测";
+    card.append(node("h2",labels[platform]),node("span",status,"badge " + (info.logged_in ? "good" : "")),
+      node("div",value(info.account_label,"暂无账号摘要")),node("small","最后检测 " + date(info.last_checked_at)));
+    if (!info.logged_in && info.last_verified_at) card.append(node("small","上次核验该账号 " + date(info.last_verified_at),"muted"));
+    if (info.circuit_breaker_tripped) {
+      card.append(node("p","风控熔断 · " + value(info.circuit_breaker_reason,"请先确认登录状态"),"warn"),
+        action("解除熔断",async () => {
+          await post("/accounts/" + platform + "/credentials",{clear_circuit_breaker:true});
+          await loadAccounts();
+          message("已解除熔断");
+        }));
+    }
+    card.append(node("small","掉线观测 · 24 小时 " + value(info.disconnects_24h) + " 次 / 7 天 " + value(info.disconnects_7d) + " 次",
+      info.disconnect_alert ? "warn" : "muted"));
+    if (info.disconnect_alert) card.append(node("p","已观测到掉线，当前待恢复","warn"));
+    const portalLabel = {opendesign:"打开 OpenDesign", qq:"打开 QQ 登录窗口", bilibili:"打开 B 站登录页",
+      xiaoheihe:"打开小黑盒", tieba:"打开百度账号登录页"};
+    if (webUrl(info.login_url)) card.append(link(portalLabel[platform],info.login_url));
+    if (info.error) card.append(node("p",info.error,"warn"));
+    card.append(action("检测 " + labels[platform],() => checkAccounts(platform)));
+    if (info.desktop_login_supported) card.append(action(overview.login_memory_override_supported ? "打开本机登录窗（临时放宽内存）" : "打开本机独立登录窗",async () => {
+      const data = await post("/accounts/" + platform + "/open-login-window");
+      message(value(data.message,"已请求打开独立登录窗"));
+    }));
+    if (platform === "qq") {
+      card.append(node("small","账号摘要只显示主人 QQ 的末四位。","muted"));
+      for (const [name,url] of [["NeroNet 面板",services.neronet?.webui_url],["AstrBot 面板",info.astrbot_url || services.astrbot?.webui_url]]) {
+        if (webUrl(url) && webUrl(url) !== webUrl(info.login_url)) card.append(link(name,url));
+      }
+    }
+    if (!info.desktop_login_supported && ["xiaoheihe","tieba"].includes(platform)) {
+      card.append(node("small","在本机浏览器登录后，将该站点的 Cookie 保存到下方。","muted"));
+    }
+    const form = node("form");
+    const inputs = platform === "opendesign" ? [["api_key","API Key","password"]] : platform === "qq" ?
+      [["owner_qq","主人 QQ","text"],["webui_url","QQ 面板地址","url"]] : [["cookie","Cookie","password"]];
+    for (const [name,title,type] of inputs) {
+      const label = node("label",title,"wide");
+      const input = node("input");
+      Object.assign(input,{name,type,autocomplete:"off"});
+      if (name === "owner_qq") Object.assign(input,{pattern:"[0-9]+",inputMode:"numeric"});
+      label.append(input);
+      form.append(label);
+    }
+    form.append(node("button","保存并检测","primary"));
+    submit(form,async payload => {
+      if (!Object.keys(payload).length) throw new Error("请先填写要保存的凭据。");
+      await post("/accounts/" + platform + "/credentials",payload);
+      form.reset();
+      if (payload.owner_qq) $("chat-form").elements.sender_id.value = payload.owner_qq;
+      await loadAccounts();
+      message("已保存凭据");
+    });
+    card.append(form);
+    return card;
+  }));
+}
+function accountFormInUse() {
+  const cards = $("account-cards");
+  return $("qr").open || cards.contains(document.activeElement) ||
+    [...cards.querySelectorAll("form input")].some(input => input.value);
+}
+async function loadAccounts(preserveForm = false) {
+  const data = await api("/accounts");
+  if (preserveForm && accountFormInUse()) return;
+  const accountData = data.accounts ?? data;
+  accounts = Array.isArray(accountData) ? Object.fromEntries(array(accountData).filter(item => accountNames.includes(item.platform)).map(item => [item.platform,item])) : accountData;
+  renderAccounts();
+}
+let accountRefreshRunning = false;
+window.setInterval(async () => {
+  if (tab !== "accounts" || document.hidden || accountRefreshRunning || accountFormInUse()) return;
+  accountRefreshRunning = true;
+  const note = $("account-auto-refresh");
+  try {
+    await loadAccounts(true);
+    note.textContent = "后台每 5 分钟检测账号，页面每 15 秒刷新状态。";
+  } catch {
+    note.textContent = "暂时无法刷新，当前显示上次取得的状态。";
+  } finally {
+    accountRefreshRunning = false;
+  }
+}, 15000);
+async function checkAccounts(platform) {
+  await post("/accounts/check",platform ? {platform} : {});
+  await loadAccounts();
+  message("账号检测完成");
+}
+async function startQR() {
+  const session = ++qrSession;
+  $("qr-status").textContent = "正在获取二维码…";
+  $("qr-image").hidden = true;
+  $("qr-link").value = "";
+  $("qr").showModal();
+  try {
+    const data = await post("/accounts/bilibili/qr/start");
+    if (session !== qrSession) return;
+    const url = webUrl(data.url);
+    if (!url || !data.qrcode_key) throw new Error("B站未返回可用的扫码链接，请重试。");
+    $("qr-link").value = url;
+    // The image service receives only the official QR URL. Copy remains available if the image fails.
+    $("qr-image").src = "https://api.qrserver.com/v1/create-qr-code/?size=230x230&data=" + encodeURIComponent(url);
+    $("qr-image").hidden = false;
+    $("qr-status").textContent = "请用哔哩哔哩 App 扫码并确认（二维码由外部图片服务生成）。";
+    async function poll() {
+      if (session !== qrSession) return;
+      try {
+        const result = await api("/accounts/bilibili/qr/poll?" + new URLSearchParams({qrcode_key:data.qrcode_key}));
+        if (session !== qrSession) return;
+        if (result.status === "confirmed" || result.logged_in === true) {
+          $("qr-status").textContent = "B站登录成功";
+          $("qr-image").hidden = true;
+          $("qr-link").value = "";
+          message("B站登录成功，账号状态已更新");
+          await loadAccounts();
+          return;
+        }
+        if (result.status === "expired") {
+          $("qr-status").textContent = "二维码已过期，请关闭后重新获取。";
+          $("qr-image").hidden = true;
+          $("qr-link").value = "";
+          return;
+        }
+        $("qr-status").textContent = result.status === "scanned" ? "已扫码，请在手机上确认。" : "等待哔哩哔哩 App 扫码…";
+        qrTimer = setTimeout(poll,2500);
+      } catch (error) {
+        if (session === qrSession) $("qr-status").textContent = error.message;
+      }
+    }
+    qrTimer = setTimeout(poll,2500);
+  } catch (error) {
+    if (session === qrSession) $("qr-status").textContent = error.message;
+  }
+}
+$("qr").addEventListener("close",() => {
+  ++qrSession;
+  clearTimeout(qrTimer);
+  $("qr-image").removeAttribute("src");
+  $("qr-link").value = "";
+});
+$("qr-image").addEventListener("error",() => {
+  $("qr-image").hidden = true;
+});
+$("qr-copy").addEventListener("click",() => run($("qr-copy"),async () => {
+  if (!$("qr-link").value) throw new Error("当前没有可复制的扫码链接。");
+  try { await navigator.clipboard.writeText($("qr-link").value); message("扫码链接已复制"); }
+  catch { $("qr-link").select(); $("qr-status").textContent = "已选中链接，请手动复制。"; }
+}));
+
+function bubble(text, mine = false) {
+  const log = $("chat-log");
+  log.append(node("p",text,mine ? "bubble mine" : "bubble"));
+  log.scrollTop = log.scrollHeight;
+}
+async function loadReminders() {
+  const data = await api("/reminders");
+  rows("reminders",data.items ?? data.reminders ?? data,"暂无提醒，可以添加一次性任务。",(li,item) => {
+    li.append(node("p",value(item.content)),node("p",[date(item.next_run_at),value(item.target_entity_id),
+      item.cron_or_once === "once" ? "一次" : value(item.cron_or_once),item.enabled === 0 || item.enabled === false ? "停用" : ""].filter(Boolean).join(" · "),"muted"));
+    if (item.id != null) li.append(action("删除提醒",async () => {
+      if (!confirm("删除这条提醒？")) return;
+      await api("/reminders/" + encodeURIComponent(item.id),"DELETE");
+      await loadReminders();
+    }));
+  });
+}
+async function loadMemory() {
+  const request = ++memoryRequest;
+  const query = new URLSearchParams(fields($("search")));
+  const data = await api("/memory?" + query);
+  if (request !== memoryRequest) return;
+  rows("episodes",data.episodes ?? data.items ?? data,"未找到经历，可以更换关键词或平台。",(li,item) => {
+    li.append(node("strong",value(item.title,"记忆片段")),node("p",item.summary,"output"),
+      node("small",[labels[item.source] || item.source,date(item.created_at)].filter(Boolean).join(" · ")));
+    if (webUrl(item.url)) li.append(node("br"),link("查看来源",item.url));
+  });
+  rows("relations",data.relations,"暂无人物画像，QQ 互动后会逐步积累。",(li,item) => {
+    li.append(node("strong",value(item.display_name,item.entity_id || "未知人物")),
+      node("p",[labels[item.platform] || item.platform,item.role,item.affinity == null ? "" : "亲密度 " + item.affinity].filter(Boolean).join(" · "),"muted"),
+      node("p",item.style_notes,"output"));
+    if (item.profile_json && item.profile_json !== "{}") li.append(node("p",typeof item.profile_json === "string" ? item.profile_json : JSON.stringify(item.profile_json),"muted output"));
+  });
+}
+async function loadPending() {
+  const data = await api("/evolution?status=pending");
+  rows("pending",array(data.pending ?? data.items ?? data).filter(item => !item.status || item.status === "pending"),
+    "暂无待审核语料。",(li,item) => {
+      li.append(node("small",[item.kind,item.source_ref,date(item.created_at)].filter(Boolean).join(" · "),"muted"),
+        node("p",value(item.content),"output"));
+      if (item.id == null) return;
+      const controls = node("div",null,"row");
+      for (const [text,status] of [["收编（批准）","approved"],["拉黑（拒绝）","rejected"]]) {
+        controls.append(action(text,async () => {
+          await post("/evolution/" + encodeURIComponent(item.id) + "/review",{status});
+          await loadPending();
+          message("审核已保存");
+        }));
+      }
+      li.append(controls);
+    });
+}
+function tags(raw) {
+  if (typeof raw === "string") {
+    try { raw = JSON.parse(raw); }
+    catch { return raw; }
+  }
+  return array(raw).join("、");
+}
+async function loadStickers() {
+  const data = await api("/stickers");
+  rows("sticker-list",data.stickers ?? data.items ?? data,"暂无表情包，可用旧资产迁移工具导入。",(li,item) => {
+    li.append(node("strong",value(item.name,"未命名表情包")),
+      node("p","标签 " + (tags(item.tags) || "暂无") + " · 使用 " + (item.use_count ?? 0) + " 次","muted"));
+  });
+}
+async function loadDiaries() {
+  const data = await api("/diaries");
+  rows("diary-list",data.items,"暂无日记",(li,item) => {
+    li.append(node("h3",item.title),node("small",date(item.created_at)),node("p",item.summary,"output"));
+  });
+}
+
+async function loadOriginalPosts() {
+  const data = await api("/original-posts");
+  const container = $("original-posts");
+  container.replaceChildren();
+  const labels = {empty:"尚无尝试",pending:"草稿待发送",queued:"已入队，等待回执",sending:"发送中，等待回执",published:"已收到发布回执",failed:"发布失败",uncertain:"结果待核对",rejected:"草稿已拒绝"};
+  for (const item of data.items) {
+    const card = node("article",null,"card");
+    card.append(node("h3",item.name),node("p","下次计划：" + (item.next_at ? date(item.next_at) : "首次排期尚未生成")));
+    const success = node("p","最近成功：");
+    if (item.last_success) {
+      success.append(document.createTextNode(date(item.last_success.at) + " "));
+      if (webUrl(item.last_success.url)) {
+        const link = node("a","查看发布"); link.href = item.last_success.url; link.target = "_blank"; link.rel = "noopener noreferrer"; success.append(link);
+      } else success.append(document.createTextNode("已有回执，暂无链接"));
+    } else success.append(document.createTextNode("暂无已确认发布"));
+    card.append(success,node("p","最新尝试：" + (labels[item.latest_status] || "待核对")),node("p","需要操作：" + item.operation));
+    container.append(card);
+  }
+}
+
+async function loadPublishing() {
+  const [drafts,sent] = await Promise.all([api("/drafts?status=pending"),api("/sent")]);
+  rows("draft-list",drafts.items,"暂无待审核草稿",(li,item) => {
+    const editor = node("textarea");
+    editor.value = item.content;
+    editor.rows = 3;
+    editor.setAttribute("aria-label","草稿内容");
+    const buttons = node("div",null,"row");
+    if (webUrl(item.target_url)) buttons.append(action("复制评论",async () => {
+      try { await navigator.clipboard.writeText(editor.value.trim()); message("评论已复制"); }
+      catch { editor.select(); message("已选中评论，可手动复制。"); }
+    }));
+    buttons.append(action("批准发布",async () => {
+      const result = await post("/drafts/" + item.id + "/publish",{content:editor.value.trim()});
+      await loadPublishing();
+      message(result.queued ? "已加入发送队列" : "发布成功");
+    }),action("驳回",async () => {
+      await post("/drafts/" + item.id + "/reject");
+      await loadPublishing();
+      message("草稿已驳回");
+    }));
+    li.append(node("h3",value(labels[item.platform],item.platform) + " · " + value(item.target_title || item.action_type)));
+    if (webUrl(item.target_url)) li.append(link("查看原帖",item.target_url));
+    li.append(editor,buttons);
+  });
+  const history = array(sent.items);
+  $("sent-empty").textContent = history.length ? "" : "暂无外发记录";
+  $("sent-list").replaceChildren(...history.map(item => {
+    const row = node("tr");
+    row.append(node("td",item.sent_at ? date(item.sent_at) : date(item.created_at) + (item.kind === "outbox" ? " 入队" : "")),node("td",value(labels[item.platform],item.platform) + " · " + value(item.target) + (item.reason ? " · " + item.reason : "")),
+      node("td",value(item.content),"output"),
+      node("td",value({sent:"已发送",pending:"待发送",dispatching:"等待回执",uncertain:"待核对",failed:"发送失败"}[item.status],item.status)));
+    return row;
+  }));
+}
+
+for (const platform of ["bilibili","xiaoheihe","tieba"]) {
+  $("browse-actions").append(action("浏览 " + labels[platform] + " 并拟稿",async () => {
+    $("browse-status").textContent = "正在读取 " + labels[platform] + "…";
+    $("browse-items").replaceChildren();
+    try {
+      const data = await post("/browse/" + platform);
+      const items = array(data.items);
+      rows("browse-items",items,"这次没有读到帖子",(li,item) => {
+        li.append(webUrl(item.url) ? link(item.title,item.url) : node("span",item.title),node("p",item.summary));
+      });
+      $("browse-status").textContent = "已读取 " + items.length + " 条。" + (data.draft_id ? "草稿已加入下方待审批列表。" : "本次没有新增草稿。");
+      await loadPublishing();
+    } catch (error) {
+      $("browse-status").textContent = error.message;
+      throw error;
+    }
+  }));
+}
+
+function renderGreetings() {
+  const config = overview.greetings;
+  if (!config) return;
+  const form = $("greetings-form").elements;
+  form.enabled.checked = config.enabled;
+  form.sample_friend_count.value = config.sample_friend_count;
+  [form.morning_start.value,form.morning_end.value] = config.morning_window;
+  [form.night_start.value,form.night_end.value] = config.night_window;
+}
+
+async function loadRoutines() {
+  const data = await api("/routines");
+  rows("routine-list",data.items,"暂无每日任务",(li,item) => {
+    li.append(node("h3",item.name),node("p",item.schedule_time + " · " + value(labels[item.target_platform],item.target_platform) +
+      " · " + (item.enabled ? "已启用" : "已停用")),node("p",item.prompt,"output"),
+      action(item.enabled ? "停用" : "启用",async () => {
+        await post("/routines/" + item.id + "/toggle");
+        await loadRoutines();
+      }),action("删除",async () => {
+        await api("/routines/" + item.id,"DELETE");
+        await loadRoutines();
+      }));
+  });
+}
+
+async function refreshTab(report = false) {
+  const overviewLoad = loadOverview();
+  const work = {overview:() => [loadFeed()],accounts:() => [overviewLoad.catch(() => {}).then(loadAccounts)],
+    diaries:() => [loadDiaries()], publishing:() => [loadPublishing(),loadOriginalPosts()],
+    command:() => [loadReminders(),loadRoutines(),overviewLoad.then(renderGreetings)],
+    memory:() => [loadMemory(),loadPending(),loadStickers()]};
+  const results = await Promise.allSettled([overviewLoad,...work[tab]()]);
+  const failures = [...new Set(results.filter(result => result.status === "rejected").map(result => result.reason.message))];
+  if (failures.length) message(failures.join(" "),true);
+  else if (report) message("已刷新");
+}
+
+for (const button of document.querySelectorAll("[data-tab]")) button.addEventListener("click",() => {
+  tab = button.dataset.tab;
+  for (const other of document.querySelectorAll("[data-tab]")) {
+    const selected = other === button;
+    $(other.dataset.tab).hidden = !selected;
+    if (selected) other.setAttribute("aria-current","page");
+    else other.removeAttribute("aria-current");
+  }
+  run(null,() => refreshTab());
+});
+for (const select of document.querySelectorAll(".platforms")) {
+  select.add(new Option(select.name === "source" ? "全部来源" : "自动选择",""));
+  const options = select.name === "source" ? [...platforms,"legacy","owner","diary"] : platforms;
+  for (const platform of options) select.add(new Option(labels[platform],platform));
+}
+for (const name of ["bilibili","xiaoheihe","tieba","qzone"]) {
+  const label = node("label",labels[name]);
+  const select = node("select");
+  select.name = name;
+  select.add(new Option("等待状态","",true,true));
+  select.options[0].disabled = true;
+  for (const [mode,text] of Object.entries(modes)) select.add(new Option(text + " · " + mode,mode));
+  select.addEventListener("change",() => run(select,async () => {
+    try {
+      await post("/platform/" + name,{mode:select.value});
+      await loadOverview();
+      message(labels[name] + "权限已更新");
+    } finally {
+      select.disabled = false;
+      const info = overview.platforms?.[name];
+      select.value = typeof info === "string" ? info : info?.mode || "";
+    }
+  }));
+  label.append(select);
+  $("permissions").append(label);
+}
+submit($("command-form"),async payload => {
+  if (!payload.command) throw new Error("请填写指令。");
+  $("command-result").textContent = "正在提交…";
+  try {
+    const result = await post("/command",payload);
+    $("command-result").textContent = typeof result.result === "string" ? result.result : JSON.stringify(result.result ?? result,null,2);
+  } catch (error) {
+    $("command-result").textContent = error.message;
+    throw error;
+  }
+});
+submit($("chat-form"),async payload => {
+  if (!payload.content) throw new Error("请输入消息。");
+  bubble(payload.content,true);
+  $("chat-form").elements.content.value = "";
+  $("facet").textContent = "等待大肥鱼回复…";
+  try {
+    const reply = await post("/api/v1/chat/incoming",{...payload,platform:"qq",sender_name:"主人",session_type:"private",session_id:payload.sender_id,mentioned:false});
+    const replies = array(reply.bubbles).filter(text => typeof text === "string" && text.length);
+    $("facet").textContent = reply.facet ? "性格侧面 " + value(facets[reply.facet],reply.facet) : "暂无性格侧面";
+    if (reply.should_reply === false || !replies.length) {
+      bubble("本次没有回复");
+      return;
+    }
+    const delays = array(reply.delay_ms);
+    for (const [index,text] of replies.entries()) {
+      const delay = Number.isFinite(delays[index]) ? Math.max(0,Math.min(10000,delays[index])) : 450;
+      await wait(delay);
+      bubble(text);
+    }
+  } catch (error) {
+    $("facet").textContent = error.message;
+    throw error;
+  }
+});
+submit($("reminder-form"),async payload => {
+  if (!payload.content) throw new Error("请填写提醒内容。");
+  await post("/reminders",{...payload,platform:"qq",next_run_at:new Date(payload.next_run_at).toISOString()});
+  $("reminder-form").reset();
+  await loadReminders();
+  message("提醒已添加");
+});
+submit($("qzone-form"),async payload => {
+  const result = await post("/drafts/qzone",{content:payload.content,publish_now:!!payload.publish_now,ugc_right:Number(payload.ugc_right || 64)});
+  $("qzone-form").reset();
+  await loadPublishing();
+  message(result.queued ? "QQ 空间内容已入队" : "QQ 空间草稿已保存，等待审批");
+});
+const qzoneReplyForm = $("qzone-reply-form");
+$("qzone-read-comments").addEventListener("click",() => run($("qzone-read-comments"),async () => {
+  const tid = qzoneReplyForm.elements.tid;
+  if (!tid.reportValidity()) return;
+  const data = await api("/qzone/comments/" + encodeURIComponent(tid.value.trim()));
+  rows("qzone-comments",data.items,"这条说说暂无评论",(li,item) => li.append(
+    action(value(item.name,"QQ 空间评论") + " · " + item.content,async () => {
+      qzoneReplyForm.elements.comment_id.value = item.id;
+      qzoneReplyForm.elements.content.focus();
+    })
+  ));
+}));
+submit(qzoneReplyForm,async payload => {
+  await post("/drafts/qzone/reply",payload);
+  qzoneReplyForm.reset();
+  $("qzone-comments").replaceChildren();
+  await loadPublishing();
+  message("QQ 空间回复已保存，等待审批。");
+});
+submit($("routine-form"),async payload => {
+  await post("/routines",payload);
+  $("routine-form").reset();
+  await loadRoutines();
+});
+submit($("greetings-form"),async payload => {
+  await post("/greetings/config",{enabled:!!payload.enabled,
+    morning_window:[payload.morning_start,payload.morning_end],night_window:[payload.night_start,payload.night_end],
+    sample_friend_count:Number(payload.sample_friend_count)});
+  await loadOverview();
+  renderGreetings();
+  message("早晚安设置已保存");
+});
+for (const button of document.querySelectorAll("[data-greeting]")) button.addEventListener("click",() => run(button,async () => {
+  const result = await post("/greetings/test",{kind:button.dataset.greeting});
+  $("greeting-preview").textContent = result.preview.length
+    ? (result.queued ? "已入队 · " : "预览 · ") + result.preview.join(" ")
+    : result.skipped === "outside_greeting_window" ? "当前北京时间已超出该问候的发送时段。" : "这次没有生成合适的问候，已跳过。";
+}));
+submit($("search"),loadMemory);
+submit($("note"),async payload => {
+  if (!payload.summary) throw new Error("请填写记忆内容。");
+  await post("/memory/note",payload);
+  $("note").reset();
+  await loadMemory();
+  message("记忆已保存");
+});
+for (const button of document.querySelectorAll("[data-control]")) button.addEventListener("click",() => run(button,() => control(button.dataset.control)));
+for (const button of document.querySelectorAll("[data-service]")) button.addEventListener("click",() => run(button,() => restart(button.dataset.service)));
+for (const [id,work] of Object.entries({refresh:() => refreshTab(true),silent:() => control(quiet ? "resume" : "silent"),
+  backup:() => control("backup"),"feed-refresh":loadFeed,"account-check":() => checkAccounts(),"qr-start":startQR,
+  "diary-write":async () => {
+    const result = await post("/diaries/write");
+    await loadDiaries();
+    message(result.diary ? "已更新日记本" : "暂无可写入日记的经历");
+  },
+  "login-end":async () => {
+    await post("/accounts/login-session/end");
+    await loadOverview();
+    message("登录会话已结束");
+  },
+  "sticker-autotag":async () => {
+    await post("/stickers/autotag");
+    await loadStickers();
+    message("表情包打标完成");
+  }})) {
+  $(id).addEventListener("click",() => run($(id),work));
+}
+try { $("token").value = localStorage.getItem("X-Dafeiyu-Token") || ""; } catch {}
+$("token").addEventListener("change",() => {
+  try {
+    const token = $("token").value.trim();
+    if (token) localStorage.setItem("X-Dafeiyu-Token",token);
+    else localStorage.removeItem("X-Dafeiyu-Token");
+  } catch {}
+  connectEvents();
+  run(null,() => refreshTab());
+});
+async function refreshChatModels(force = false) {
+  const bar = $("chat-model-bar");
+  if (!bar) return;
+  try {
+    const data = await api("/models" + (force ? "?refresh=true" : ""));
+    const select = document.createElement("select");
+    select.setAttribute("aria-label", "选择聊天模型");
+    const defOpt = document.createElement("option");
+    defOpt.value = "默认";
+    defOpt.textContent = "默认自动路由 (" + (data.active_label || "") + ")";
+    defOpt.selected = !data.is_override;
+    select.append(defOpt);
+    (data.models || []).forEach((item, idx) => {
+      const opt = document.createElement("option");
+      opt.value = item.id;
+      const meta = item.quota ? item.provider_label + " · " + item.quota : item.provider_label;
+      opt.textContent = (idx + 1) + ". " + item.label + " [" + meta + "]";
+      if (data.is_override && item.active) opt.selected = true;
+      select.append(opt);
+    });
+    select.addEventListener("change", () => run(select, async () => {
+      const res = await post("/models/select", {selector: select.value});
+      message(res.message || "模型已切换");
+      await refreshChatModels(false);
+    }));
+    const btn = action("刷新余量", () => refreshChatModels(true));
+    bar.replaceChildren(node("strong", "当前聊天模型"), select, btn);
+  } catch (err) {
+    bar.replaceChildren(node("small", "模型列表暂不可用", "muted"));
+  }
+}
+
+renderOverview();
+renderAccounts();
+addFeed([]);
+rows("reminders",[],"等待 Core 加载提醒。");
+rows("episodes",[],"等待 Core 加载经历。");
+rows("relations",[],"等待 Core 加载人物画像。");
+rows("pending",[],"等待 Core 加载审核池。");
+rows("sticker-list",[],"等待 Core 加载表情包。");
+connectEvents();
+run(null,() => refreshTab());
+</script>
+</body>
+</html>
