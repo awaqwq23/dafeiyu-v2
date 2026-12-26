@@ -189,7 +189,7 @@ class AgentBridgeSettings(SettingsModel):
     token: SecretStr = SecretStr("")
     default_backend: Literal["codex", "antigravity"] = "codex"
     orchestrator_brain: Literal["deepseek", "gpt"] = "deepseek"
-    google_cli_first: bool = True
+    google_cli_first: bool = False
     google_cli_model: str = "Gemini Hydrogen (Low)"
     codex_fallback_model: str = "gpt-6.3-astra"
     codex_fallback_effort: Literal["low", "medium", "high"] = "low"

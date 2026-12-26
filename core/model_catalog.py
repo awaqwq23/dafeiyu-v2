@@ -103,9 +103,9 @@ def build_chat_model_catalog(config: Config, *, include_codex: bool | None = Non
         seen_ids.add(opt.id)
         options.append(opt)
 
-    # 0. Google CLI (Antigravity agy free/weekly quota - primary default!)
+    # 0. Google CLI (Antigravity agy) — only exposed for chat when explicitly enabled
     host_enabled = settings.agent_bridge.enabled if include_codex is None else include_codex
-    if host_enabled:
+    if host_enabled and settings.agent_bridge.google_cli_first:
         add(ChatModelOption(
             id="agy:Gemini Hydrogen (Low)",
             label="Gemini Hydrogen (Low)（谷歌CLI）",
