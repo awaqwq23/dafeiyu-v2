@@ -148,6 +148,8 @@ class LifeLoop:
                 await self.post_callback(now)
             if awake and settings.proactive_friend_enabled:
                 await self.proactive_friend_chat(now)
+            if awake:
+                await asyncio.to_thread(self.check_and_alert_owner, now)
             if awake and self.browse_callback:
                 await self._browse_if_due(now, settings.browse_interval_minutes)
             if self.llm:
@@ -486,6 +488,69 @@ class LifeLoop:
             event = self._record_event("proactive_friend", f"主动私聊 {name}", now,
                                        platform="qq", detail=" / ".join(bubbles))
         self.publish_event(event)
+        return True
+
+    def check_and_alert_owner(self, now=None) -> bool:
+        """Push concise deduped alerts to owner QQ when critical issues accumulate."""
+        owner_qq = str(self.config.settings.owner.qq_id or "").strip()
+        if not owner_qq:
+            return False
+        now = (now or self.clock()).astimezone(resolve_timezone(self.config.settings.life_loop.timezone))
+        now_utc = now.astimezone(UTC)
+        state = dict(self.db.get_state("owner_alert_state") or {})
+        last_sent_raw = str(state.get("last_sent_at") or "")
+        if last_sent_raw:
+            try:
+                if now_utc - datetime.fromisoformat(last_sent_raw.replace("Z", "+00:00")) < timedelta(hours=6):
+                    return False
+            except ValueError:
+                pass
+        since_utc = timestamp(now_utc - timedelta(hours=24))
+        failed = self.db.query(
+            "SELECT id, reason, target_id FROM outbox WHERE status='failed' AND created_at >= ? ORDER BY id DESC LIMIT 10",
+            (since_utc,),
+        )
+        uncertain = self.db.query(
+            "SELECT id, platform, action_type FROM drafts WHERE status='uncertain' ORDER BY id DESC LIMIT 20"
+        )
+        pending_cnt = int(self.db.query("SELECT COUNT(*) AS cnt FROM drafts WHERE status='pending'")[0]["cnt"] or 0)
+        import time as _time
+        raw_muted = self.db.get_state("muted_groups") or {}
+        now_ts = _time.time()
+        muted_ids = sorted(
+            str(k) for k, v in (raw_muted.items() if isinstance(raw_muted, dict) else ())
+            if isinstance(v, dict) and float(v.get("until") or 0.0) > now_ts
+        )
+        sig_parts = []
+        lines = []
+        if failed:
+            sig_parts.append(f"f:{','.join(str(r['id']) for r in failed[:5])}")
+            lines.append(f"• 失败出箱 {len(failed)} 条（最新 #{failed[0]['id']} {failed[0]['reason']}）")
+        if uncertain:
+            sig_parts.append(f"u:{len(uncertain)}:{uncertain[0]['id']}")
+            lines.append(f"• uncertain 草稿 {len(uncertain)} 条（如 {uncertain[0]['platform']} #{uncertain[0]['id']}）")
+        if pending_cnt >= 5:
+            sig_parts.append(f"p:{pending_cnt // 5}")
+            lines.append(f"• 待审草稿积压 {pending_cnt} 条")
+        if muted_ids:
+            sig_parts.append(f"m:{','.join(muted_ids)}")
+            lines.append(f"• 禁言群 {len(muted_ids)} 个：{','.join(muted_ids[:5])}")
+        if not lines:
+            return False
+        sig = "|".join(sig_parts)
+        if state.get("last_sig") == sig:
+            return False
+        msg = "【大肥鱼异常提醒】\n" + "\n".join(lines) + "\n发 /alerts 看详情，或打开控制台排查。"
+        with self.db.transaction():
+            self.db.insert(
+                "outbox", platform="qq", target_id=owner_qq, session_type="private",
+                bubbles_json=[msg], reason="console_notify", created_at=now,
+            )
+            self.db.set_state("owner_alert_state", {"last_sig": sig, "last_sent_at": timestamp(now_utc)})
+            self.db.insert(
+                "activity_feed", platform="qq", event_type="owner_alert",
+                title="推送异常提醒", detail=" / ".join(lines), level="warning", created_at=now,
+            )
         return True
 
     async def run_due_daily_routines(self, now=None, *, catchup_all_unrun: bool = False) -> int:

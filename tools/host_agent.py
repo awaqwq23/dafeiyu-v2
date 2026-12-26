@@ -575,6 +575,24 @@ class DafeiyuRestartRequest(BaseModel):
     verify_first: bool = True
     delay_sec: float = Field(default=0.0, ge=0.0, le=15.0)
     notify_owner: bool = True
+    force: bool = False
+
+
+class ClipboardRequest(BaseModel):
+    action: Literal["get", "set"] = "get"
+    text: str = Field(default="", max_length=20000)
+
+
+class DesktopOpenRequest(BaseModel):
+    target: str = Field(min_length=1, max_length=1000)
+
+
+class DesktopPowerRequest(BaseModel):
+    action: Literal["lock", "sleep", "mute", "vol_up", "vol_down", "play_pause"]
+
+
+class SendFileRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=1000)
 
 
 class WorkspaceInspectRequest(BaseModel):
@@ -707,26 +725,29 @@ class HostAgentService:
                 with suppress(OSError):
                     fpath.unlink()
 
-    def _register_artifact(self, src_path: Path) -> dict[str, Any] | None:
-        if not src_path.is_file() or src_path.suffix.lower() not in IMAGE_EXTS:
+    def _register_artifact(self, src_path: Path, *, allow_any_file: bool = False) -> dict[str, Any] | None:
+        if not src_path.is_file():
+            return None
+        if not allow_any_file and src_path.suffix.lower() not in IMAGE_EXTS:
             return None
         try:
             size = src_path.stat().st_size
         except OSError:
             return None
-        if size <= 0 or size > 20 * 1024 * 1024:
+        max_bytes = 25 * 1024 * 1024 if allow_any_file else 20 * 1024 * 1024
+        if size <= 0 or size > max_bytes:
             return None
         artifact_id = uuid4().hex[:16]
-        ext = src_path.suffix.lower() or ".png"
+        ext = src_path.suffix.lower()[:12] or (".bin" if allow_any_file else ".png")
         dst = self.artifacts_dir / f"{artifact_id}{ext}"
         try:
             shutil.copy2(src_path, dst)
         except OSError:
             return None
-        mime = mimetypes.guess_type(dst.name)[0] or "image/png"
+        mime = mimetypes.guess_type(dst.name)[0] or ("application/octet-stream" if allow_any_file else "image/png")
         rec = ArtifactRecord(
             artifact_id=artifact_id,
-            filename=dst.name,
+            filename=src_path.name if allow_any_file else dst.name,
             path=str(dst),
             mime=mime,
             size_bytes=dst.stat().st_size,
@@ -1864,6 +1885,112 @@ class HostAgentService:
         }
 
     # ------------------------------------------------------------------
+    # Direct Windows Desktop Controls (screenshot / clipboard / open / power / sendfile)
+    # ------------------------------------------------------------------
+    def capture_screenshot(self) -> dict[str, Any]:
+        """Capture primary screen PNG and register as an artifact."""
+        tmp_path = self.artifacts_dir / f"shot-{uuid4().hex[:10]}.png"
+        ps_path = str(tmp_path).replace("'", "''")
+        script = (
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
+            "$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; "
+            "$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; "
+            "$g = [System.Drawing.Graphics]::FromImage($bmp); "
+            "$g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); "
+            f"$bmp.Save('{ps_path}', [System.Drawing.Imaging.ImageFormat]::Png); "
+            "$g.Dispose(); $bmp.Dispose(); "
+            "Write-Output \"$($b.Width)x$($b.Height)\""
+        )
+        code, stdout, stderr = _run_quick_cmd(["powershell", "-NoProfile", "-Command", script], timeout=15.0)
+        if code != 0 or not tmp_path.is_file():
+            return {"ok": False, "error": (stderr or stdout or "screenshot failed")[:400]}
+        art = self._register_artifact(tmp_path)
+        with suppress(OSError):
+            tmp_path.unlink()
+        if not art:
+            return {"ok": False, "error": "failed to register screenshot artifact"}
+        return {"ok": True, "resolution": stdout.strip(), "artifact": art}
+
+    def clipboard_action(self, req: ClipboardRequest) -> dict[str, Any]:
+        if req.action == "get":
+            code, stdout, stderr = _run_quick_cmd(
+                ["powershell", "-NoProfile", "-Command", "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard -Raw"],
+                timeout=10.0,
+            )
+            if code != 0:
+                return {"ok": False, "error": (stderr or "Get-Clipboard failed")[:300]}
+            return {"ok": True, "action": "get", "text": stdout[:8000]}
+        encoded = base64.b64encode(req.text.encode("utf-8")).decode("ascii")
+        script = (
+            f"$t = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{encoded}')); "
+            "Set-Clipboard -Value $t"
+        )
+        code, _, stderr = _run_quick_cmd(["powershell", "-NoProfile", "-Command", script], timeout=10.0)
+        if code != 0:
+            return {"ok": False, "error": (stderr or "Set-Clipboard failed")[:300]}
+        return {"ok": True, "action": "set", "length": len(req.text)}
+
+    def open_app_or_url(self, req: DesktopOpenRequest) -> dict[str, Any]:
+        raw = req.target.strip()
+        allowed_apps = {
+            "notepad", "calc", "explorer", "cmd", "powershell", "code",
+            "wt", "mspaint", "taskmgr", "msedge", "chrome", "firefox",
+        }
+        if re.match(r"^https?://", raw, re.I):
+            safe_target = raw
+        elif raw.lower() in allowed_apps or raw.lower().removesuffix(".exe") in allowed_apps:
+            safe_target = raw
+        else:
+            resolved = resolve_host_path_alias(raw, self.list_known_workspaces())
+            if not resolved or not Path(resolved).exists():
+                return {"ok": False, "error": f"找不到路径或不在常用应用白名单内：{raw[:120]}"}
+            safe_target = resolved
+        ps_target = safe_target.replace("'", "''")
+        code, _, stderr = _run_quick_cmd(
+            ["powershell", "-NoProfile", "-Command", f"Start-Process -FilePath '{ps_target}'"],
+            timeout=10.0,
+        )
+        if code != 0:
+            return {"ok": False, "error": (stderr or "Start-Process failed")[:300]}
+        return {"ok": True, "opened": safe_target}
+
+    def desktop_power_action(self, req: DesktopPowerRequest) -> dict[str, Any]:
+        act = req.action
+        key_codes = {"mute": 173, "vol_down": 174, "vol_up": 175, "play_pause": 179}
+        if act == "lock":
+            cmd = ["rundll32.exe", "user32.dll,LockWorkStation"]
+        elif act == "sleep":
+            cmd = [
+                "powershell", "-NoProfile", "-Command",
+                "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)",
+            ]
+        elif act in key_codes:
+            vk = key_codes[act]
+            cmd = [
+                "powershell", "-NoProfile", "-Command",
+                f"$ws = New-Object -ComObject WScript.Shell; $ws.SendKeys([char]{vk})",
+            ]
+        else:
+            return {"ok": False, "error": f"unsupported action: {act}"}
+        code, _, stderr = _run_quick_cmd(cmd, timeout=10.0)
+        if code != 0:
+            return {"ok": False, "error": (stderr or f"{act} failed")[:300]}
+        return {"ok": True, "action": act}
+
+    def send_local_file(self, req: SendFileRequest) -> dict[str, Any]:
+        resolved = resolve_host_path_alias(req.path.strip(), self.list_known_workspaces())
+        target = Path(resolved)
+        if not target.is_file():
+            return {"ok": False, "error": f"文件不存在：{req.path[:180]}"}
+        if target.stat().st_size > 25 * 1024 * 1024:
+            return {"ok": False, "error": "文件超过 25 MB 上限，请先压缩后再发。"}
+        art = self._register_artifact(target, allow_any_file=True)
+        if not art:
+            return {"ok": False, "error": "注册文件附件失败（可能为空或无权限）。"}
+        is_image = target.suffix.lower() in IMAGE_EXTS
+        return {"ok": True, "kind": "image" if is_image else "file", "artifact": art, "path": str(target)}
+
+    # ------------------------------------------------------------------
     # Dafeiyu Self-Repair / Self-Upgrade & Safe Restart
     # ------------------------------------------------------------------
     def get_dafeiyu_info(self) -> dict[str, Any]:
@@ -2607,12 +2734,44 @@ def create_host_agent_app(
     async def run_shell(payload: ShellExecRequest) -> dict[str, Any]:
         return await asyncio.to_thread(svc.run_shell_command, payload)
 
+    @app.post("/v1/desktop/screenshot", dependencies=[Depends(verify_request)])
+    async def desktop_screenshot() -> dict[str, Any]:
+        return await asyncio.to_thread(svc.capture_screenshot)
+
+    @app.post("/v1/desktop/clipboard", dependencies=[Depends(verify_request)])
+    async def desktop_clipboard(payload: ClipboardRequest) -> dict[str, Any]:
+        return await asyncio.to_thread(svc.clipboard_action, payload)
+
+    @app.post("/v1/desktop/open", dependencies=[Depends(verify_request)])
+    async def desktop_open(payload: DesktopOpenRequest) -> dict[str, Any]:
+        return await asyncio.to_thread(svc.open_app_or_url, payload)
+
+    @app.post("/v1/desktop/power", dependencies=[Depends(verify_request)])
+    async def desktop_power(payload: DesktopPowerRequest) -> dict[str, Any]:
+        return await asyncio.to_thread(svc.desktop_power_action, payload)
+
+    @app.post("/v1/desktop/sendfile", dependencies=[Depends(verify_request)])
+    async def desktop_sendfile(payload: SendFileRequest) -> dict[str, Any]:
+        return await asyncio.to_thread(svc.send_local_file, payload)
+
     @app.get("/v1/dafeiyu/info", dependencies=[Depends(verify_request)])
     async def dafeiyu_info() -> dict[str, Any]:
         return await asyncio.to_thread(svc.get_dafeiyu_info)
 
     @app.post("/v1/dafeiyu/restart", dependencies=[Depends(verify_request)])
     async def dafeiyu_restart(payload: DafeiyuRestartRequest) -> dict[str, Any]:
+        if payload.target in {"host_agent", "all"} and not payload.force:
+            running = [
+                {"job_id": j.job_id, "backend": j.backend, "pid": j.pid, "elapsed_sec": round(float(j.elapsed_sec or 0.0), 1)}
+                for j in svc.jobs.values() if j.status in {"queued", "running"}
+            ]
+            if running:
+                return {
+                    "ok": False,
+                    "stage": "running_jobs",
+                    "running_jobs": running,
+                    "error": f"当前有 {len(running)} 个任务正在运行，为避免中断已暂停重启（确认强行重启请加 force=true）。",
+                }
         if payload.verify_first:
             check = await asyncio.to_thread(svc.verify_dafeiyu_code)
             if not check["ok"]:

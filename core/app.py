@@ -7,7 +7,7 @@ import logging
 import os
 import re
 from contextlib import asynccontextmanager, suppress
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hmac import compare_digest
 from pathlib import Path
 from shutil import copyfile
@@ -584,7 +584,7 @@ def create_app(data_dir: str | Path | None = None, start_loop: bool = True) -> F
 
     @api.get("/agent/media/{filename}")
     def agent_media(filename: str):
-        if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}\.(?:png|jpg|jpeg|webp|gif|bmp)", filename, re.I):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{4,80}", filename) or ".." in filename:
             raise HTTPException(400, "Invalid media filename")
         media_root = (directory / "agent_media").resolve()
         target = (media_root / filename).resolve()
@@ -1297,6 +1297,111 @@ def create_app(data_dir: str | Path | None = None, start_loop: bool = True) -> F
             return await agent_bridge._request("POST", f"/v1/jobs/{job_id}/cancel", timeout=10.0)
         except Exception as exc:
             raise HTTPException(502, f"Unable to cancel host agent job: {exc}") from exc
+
+    @console.post("/agent/unbind")
+    def console_agent_unbind():
+        wb = agent_bridge.get_workbench()
+        wb["active_session_id"] = ""
+        wb["active_session_title"] = ""
+        agent_bridge.save_workbench(wb)
+        return {"ok": True, "workbench": wb}
+
+    @console.get("/messages")
+    def console_messages(
+        session_id: str = "",
+        q: str = "",
+        direction: Literal["all", "in", "out"] = "all",
+        limit: Limit = 80,
+    ):
+        where = ["1=1"]
+        params: list = []
+        if session_id.strip():
+            where.append("session_id=?")
+            params.append(session_id.strip())
+        if direction in {"in", "out"}:
+            where.append("direction=?")
+            params.append(direction)
+        if q.strip():
+            where.append("(content LIKE ? OR sender_name LIKE ? OR meta_json LIKE ?)")
+            like = f"%{q.strip()}%"
+            params.extend([like, like, like])
+        params.append(limit)
+        items = db.query(
+            f"""SELECT id, session_id, platform, sender_id, sender_name, direction, content, meta_json, created_at
+                FROM messages WHERE {' AND '.join(where)} ORDER BY id DESC LIMIT ?""",
+            tuple(params),
+        )
+        sessions = db.query(
+            """SELECT session_id, COUNT(*) AS cnt, MAX(created_at) AS last_at
+               FROM messages GROUP BY session_id ORDER BY last_at DESC LIMIT 30"""
+        )
+        return {"ok": True, "items": items, "sessions": sessions}
+
+    @console.get("/budget/ledger")
+    def console_budget_ledger(days: int = 14, limit: Limit = 40):
+        days = max(1, min(90, int(days)))
+        since = timestamp(datetime.now(UTC) - timedelta(days=days))
+        by_model = db.query(
+            """SELECT model, tier, task_type, COUNT(*) AS calls,
+                 SUM(prompt_tokens) AS prompt_tokens, SUM(completion_tokens) AS completion_tokens,
+                 ROUND(SUM(credits_used), 2) AS credits_used
+               FROM budget_ledger WHERE created_at >= ?
+               GROUP BY model, tier, task_type ORDER BY calls DESC LIMIT 50""",
+            (since,),
+        )
+        by_day = db.query(
+            """SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS calls,
+                 SUM(prompt_tokens) AS prompt_tokens, SUM(completion_tokens) AS completion_tokens,
+                 ROUND(SUM(credits_used), 2) AS credits_used
+               FROM budget_ledger WHERE created_at >= ?
+               GROUP BY day ORDER BY day DESC LIMIT 30""",
+            (since,),
+        )
+        recent = db.query(
+            """SELECT id, model, tier, task_type, prompt_tokens, completion_tokens, credits_used, created_at
+               FROM budget_ledger ORDER BY id DESC LIMIT ?""",
+            (limit,),
+        )
+        return {"ok": True, "days": days, "by_model": by_model, "by_day": by_day, "recent": recent}
+
+    @console.get("/outbox")
+    def console_outbox(status: Literal["all", "pending", "sent", "failed", "cancelled"] = "all", limit: Limit = 60):
+        import time as _time
+        if status == "all":
+            items = db.query("SELECT * FROM outbox ORDER BY id DESC LIMIT ?", (limit,))
+        else:
+            items = db.query("SELECT * FROM outbox WHERE status=? ORDER BY id DESC LIMIT ?", (status, limit))
+        raw_muted = db.get_state("muted_groups") or {}
+        now_ts = _time.time()
+        muted_groups = [
+            {"group_id": str(k), "until": float(v.get("until") or 0.0), "reason": str(v.get("reason") or "")}
+            for k, v in (raw_muted.items() if isinstance(raw_muted, dict) else ())
+            if isinstance(v, dict) and float(v.get("until") or 0.0) > now_ts
+        ]
+        return {"ok": True, "items": items, "muted_groups": muted_groups}
+
+    @console.post("/outbox/{item_id}/retry")
+    def console_outbox_retry(item_id: int):
+        item = db.get("outbox", item_id)
+        if not item:
+            raise HTTPException(404, "Outbox item not found")
+        db.update("outbox", item_id, status="pending", sent_at=None)
+        return {"ok": True}
+
+    @console.post("/outbox/{item_id}/cancel")
+    def console_outbox_cancel(item_id: int):
+        item = db.get("outbox", item_id)
+        if not item:
+            raise HTTPException(404, "Outbox item not found")
+        db.update("outbox", item_id, status="cancelled")
+        return {"ok": True}
+
+    @console.post("/muted_groups/{group_id}/unmute")
+    def console_unmute_group(group_id: str):
+        raw_muted = dict(db.get_state("muted_groups") or {})
+        raw_muted.pop(str(group_id), None)
+        db.set_state("muted_groups", raw_muted)
+        return {"ok": True, "group_id": str(group_id)}
 
     @console.get("/models")
     async def console_models(refresh: bool = False):

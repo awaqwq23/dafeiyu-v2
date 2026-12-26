@@ -21,6 +21,7 @@ import re
 import time
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
+from difflib import get_close_matches
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -32,12 +33,35 @@ from .db import Database, timestamp
 from .logging_setup import EventLogger
 
 WORKBENCH_KEY = "agent_workbench"
+PENDING_CONFIRM_KEY = "agent_pending_confirmations"
+SESSION_IDLE_EXPIRE_HOURS = 6.0
+CONFIRM_TTL_SEC = 300.0
+JOB_HEARTBEAT_SEC = 120.0
 MAX_BUBBLE_CHARS = 950
 MAX_RESULT_BUBBLES = 3
 MAX_TOOL_ROUNDS = 6
 
+CONFIRM_REQUIRED_SHELL_RE = re.compile(
+    r"(?:\bremove-item\b|\bdel\s+|\berase\s+|\brmdir\b|\brd\s+|\brm\s+|\bstop-process\b|\btaskkill\b|"
+    r"\bkill\s+|\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+-[a-z]*f|\breg\s+delete\b|"
+    r"\bset-itemproperty\s+.*hklm:|\bnet\s+stop\b|\bsc\s+delete\b|\bsetsuspendstate\b)",
+    re.I,
+)
+
+KNOWN_SLASH_COMMANDS = (
+    "help", "today", "alerts", "jobs", "status", "model", "sessions", "inspect",
+    "use", "unbind", "stop", "cancel", "sh", "cmd", "shot", "screenshot", "clip",
+    "open", "lock", "sleep", "mute", "vol", "sendfile", "ok", "confirm", "no",
+    "ps", "ls", "cat", "find", "grep", "git", "locate", "cd", "brain", "codex",
+    "agy", "new", "draw", "upgrade", "restart",
+)
+
 EXPLICIT_PREFIX_RE = re.compile(
-    r"^[/／!！](agent|codex|agy|antigravity|反重力|status|状态|quota|额度|ps|进程|"
+    r"^[/／!！](help|帮助|today|日报|alerts?|告警|异常|jobs?|任务|"
+    r"sh|cmd|终端|shot|screenshot|截屏|clip|剪贴板|open|打开|"
+    r"lock|锁屏|sleep|睡眠|mute|静音|vol|音量|sendfile|发文件|"
+    r"ok|confirm|确认|no|拒绝|"
+    r"agent|codex|agy|antigravity|反重力|status|状态|quota|额度|ps|进程|"
     r"sessions?|会话|inspect|进度|use|切|切换|new|新建|unbind|解绑|exit|"
     r"brain|大脑|cd|workdir|工作区|ls|cat|read|find|grep|git|locate|找文件|"
     r"upgrade|升级|修自己|restart|重启|"
@@ -47,13 +71,14 @@ EXPLICIT_PREFIX_RE = re.compile(
 
 AGENT_CUE_RE = re.compile(
     r"(?:\bcodex\b|\bchatgpt\b|\bgpt\b|\bagy\b|\bantigravity\b|反重力|\bagent\b|小龙虾|"
-    r"\bpid\b|进程|工作区|本地文件|文件夹|目录|电脑|本机|桌面|下载|文档|磁盘|[c-zC-Z]盘|"
+    r"\bpid\b|进程|工作区|本地文件|文件夹|目录|本机|桌面|下载文件夹|文档目录|磁盘|[c-zC-Z]盘|"
     r"[A-Za-z]:\\|生图|画(?:一张|个|幅|张|出)|生成(?:一张|个|幅|张)?图|改图|p图|表情包.*画|用.{0,6}头像.{0,8}(?:画|做|改|生成)|"
-    r"提示词|喂给|总管|大脑|powershell|终端|端口|任务|精编|ppt|"
+    r"提示词|喂给|总管|大脑|powershell|终端|截屏|截图发我|剪贴板|锁屏|发文件|"
+    r"(?:看下|看看|查下|查一下|检查).{0,6}(?:电脑|端口|任务|进度|状态|额度|会话|项目|代码|文件|在跑)|"
+    r"(?:改|修|做|重写|重新生成).{0,8}(?:ppt|精编|代码|脚本|项目)|"
     r"修(?:一下)?自己|升级(?:一下)?自己|自我升级|自我修复|重启(?:一下)?(?:大肥鱼|自己|核心|astrbot|桥接|agent)|"
     r"(?:给大肥鱼|给你自己|帮自己)(?:装|安装|加|新增|升级|修|改)|装上.{0,12}插件|安装.{0,12}插件|"
-    r"(?:查看|检查|看看|问问).{0,12}(?:额度|工作情况|工作状态|运行状态|进度|会话|项目|代码|文件|在跑)|"
-    r"(?:列出|看看|查看|切到|切换|接管|续接).{0,12}(?:会话|对话|项目|工作区|文件|模型)|"
+    r"(?:列出|看看|查看|切到|切换|接管|续接).{0,12}(?:会话|对话|项目|工作区|模型)|"
     r"(?:停掉|停止|取消|中止).{0,8}(?:任务|codex|反重力|agent|进程))",
     re.I,
 )
@@ -291,6 +316,65 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                     "target": {"type": "string", "enum": ["core", "astrbot", "host_agent", "all"]},
                     "verify_first": {"type": "boolean"},
                 },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "capture_screenshot",
+            "description": "Capture the Windows host primary screen screenshot and send it directly back to owner QQ.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_clipboard",
+            "description": "Read or write the Windows host clipboard text.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["get", "set"]},
+                    "text": {"type": "string"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "open_app_or_url",
+            "description": "Open a URL (http/https), allowlisted app (notepad/calc/explorer/code/cmd/chrome/edge), or existing local path on the Windows host.",
+            "parameters": {
+                "type": "object",
+                "properties": {"target": {"type": "string"}},
+                "required": ["target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "desktop_action",
+            "description": "Perform a quick Windows desktop action: lock, mute, vol_up, vol_down, play_pause, or sleep (sleep requires owner confirmation).",
+            "parameters": {
+                "type": "object",
+                "properties": {"action": {"type": "string", "enum": ["lock", "sleep", "mute", "vol_up", "vol_down", "play_pause"]}},
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_local_file",
+            "description": "Send a local file (<= 25MB) from the Windows host directly to owner QQ.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
             },
         },
     },
@@ -534,9 +618,12 @@ class AgentBridge:
             resp.raise_for_status()
             return resp.json() if resp.content else {}
 
-    async def _download_artifact(self, artifact_id: str, filename_hint: str = "") -> str | None:
+    async def _download_artifact(self, artifact_id: str, filename_hint: str = "", *, allow_any_file: bool = False) -> str | None:
         ext = Path(filename_hint).suffix.lower() if filename_hint else ".png"
-        if ext not in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}:
+        if allow_any_file:
+            if not re.fullmatch(r"\.[a-z0-9]{1,10}", ext):
+                ext = ".bin"
+        elif ext not in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}:
             ext = ".png"
         safe_name = f"{uuid4().hex[:16]}{ext}"
         target = self.media_dir / safe_name
@@ -567,11 +654,62 @@ class AgentBridge:
             wb["last_listed_sessions"] = []
         if not isinstance(wb.get("running_jobs"), dict):
             wb["running_jobs"] = {}
+        # Auto-expire stale bound session after SESSION_IDLE_EXPIRE_HOURS when no job is running.
+        if wb.get("active_session_id") and not wb.get("running_jobs"):
+            updated_raw = str(wb.get("updated_at") or "").strip()
+            if updated_raw:
+                try:
+                    dt = datetime.fromisoformat(updated_raw.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=UTC)
+                    if datetime.now(UTC) - dt.astimezone(UTC) > timedelta(hours=SESSION_IDLE_EXPIRE_HOURS):
+                        old_title = str(wb.get("active_session_title") or wb["active_session_id"][:8])
+                        wb["expired_session_notice"] = f"上次绑定的会话「{old_title}」空闲已超过 {int(SESSION_IDLE_EXPIRE_HOURS)} 小时，已自动解绑。"
+                        wb["active_session_id"] = ""
+                        wb["active_session_title"] = ""
+                        wb["updated_at"] = timestamp()
+                        self.db.set_state(WORKBENCH_KEY, wb)
+                except ValueError:
+                    pass
         return wb
 
     def save_workbench(self, wb: dict[str, Any]) -> None:
+        wb.pop("expired_session_notice", None)
         wb["updated_at"] = timestamp()
         self.db.set_state(WORKBENCH_KEY, wb)
+
+    def _create_confirmation(self, kind: str, summary: str, payload: dict[str, Any]) -> str:
+        raw = self.db.get_state(PENDING_CONFIRM_KEY)
+        now = time.time()
+        items = {
+            k: v for k, v in (raw.items() if isinstance(raw, dict) else ())
+            if isinstance(v, dict) and float(v.get("expires_at") or 0.0) > now
+        }
+        cid = uuid4().hex[:6]
+        items[cid] = {
+            "id": cid,
+            "kind": kind,
+            "summary": summary[:300],
+            "payload": payload,
+            "created_at": timestamp(),
+            "expires_at": now + CONFIRM_TTL_SEC,
+        }
+        self.db.set_state(PENDING_CONFIRM_KEY, items)
+        return cid
+
+    def _pop_confirmation(self, cid: str) -> dict[str, Any] | None:
+        raw = self.db.get_state(PENDING_CONFIRM_KEY)
+        if not isinstance(raw, dict):
+            return None
+        now = time.time()
+        items = {
+            k: v for k, v in raw.items()
+            if isinstance(v, dict) and float(v.get("expires_at") or 0.0) > now
+        }
+        key = cid.strip().lower()
+        picked = items.pop(key, None) if key else (items.pop(next(iter(items)), None) if len(items) == 1 else None)
+        self.db.set_state(PENDING_CONFIRM_KEY, items)
+        return picked
 
     async def shutdown(self) -> None:
         tasks = list(self._watchers.values())
@@ -689,6 +827,50 @@ class AgentBridge:
         rest = (m.group(2) or "").strip()
         default_backend = wb.get("active_backend") or self.config.settings.agent_bridge.default_backend
 
+        if cmd in {"help", "帮助"}:
+            return {"is_agent_request": True, "action": "help"}
+        if cmd in {"today", "日报"}:
+            return {"is_agent_request": True, "action": "today"}
+        if cmd in {"alert", "alerts", "告警", "异常"}:
+            return {"is_agent_request": True, "action": "alerts"}
+        if cmd in {"job", "jobs", "任务"}:
+            return {"is_agent_request": True, "action": "jobs"}
+        if cmd in {"ok", "confirm", "确认"}:
+            return {"is_agent_request": True, "action": "confirm_action", "confirm_id": rest}
+        if cmd in {"no", "拒绝"}:
+            return {"is_agent_request": True, "action": "reject_action", "confirm_id": rest}
+        if cmd in {"sh", "cmd", "终端"}:
+            return {"is_agent_request": True, "action": "shell", "command": rest}
+        if cmd in {"shot", "screenshot", "截屏"}:
+            return {"is_agent_request": True, "action": "screenshot"}
+        if cmd in {"clip", "剪贴板"}:
+            if not rest or rest.lower() in {"get", "read", "看", "读"}:
+                return {"is_agent_request": True, "action": "clipboard", "clip_action": "get", "text": ""}
+            clip_text = rest[4:].strip() if rest.lower().startswith("set ") else rest
+            return {"is_agent_request": True, "action": "clipboard", "clip_action": "set", "text": clip_text}
+        if cmd in {"open", "打开"}:
+            return {"is_agent_request": True, "action": "open_target", "target": rest}
+        if cmd in {"lock", "锁屏"}:
+            return {"is_agent_request": True, "action": "desktop_power", "power_action": "lock"}
+        if cmd in {"sleep", "睡眠"}:
+            return {"is_agent_request": True, "action": "desktop_power", "power_action": "sleep"}
+        if cmd in {"mute", "静音"}:
+            return {"is_agent_request": True, "action": "desktop_power", "power_action": "mute"}
+        if cmd in {"vol", "音量"}:
+            low = rest.lower()
+            if low in {"up", "+", "大", "加"}:
+                pa = "vol_up"
+            elif low in {"down", "-", "小", "减"}:
+                pa = "vol_down"
+            elif low in {"mute", "静音"}:
+                pa = "mute"
+            elif low in {"play", "pause", "暂停", "播放"}:
+                pa = "play_pause"
+            else:
+                return {"is_agent_request": True, "action": "help"}
+            return {"is_agent_request": True, "action": "desktop_power", "power_action": pa}
+        if cmd in {"sendfile", "发文件"}:
+            return {"is_agent_request": True, "action": "sendfile", "path": rest}
         if cmd in {"agent", "status", "状态", "quota", "额度"}:
             return {"is_agent_request": True, "action": "status"}
         if cmd in {"ps", "进程"}:
@@ -1215,12 +1397,105 @@ class AgentBridge:
             return resp, False
 
         if name == "run_host_shell":
+            cmd_str = str(args.get("command") or "").strip()
+            if CONFIRM_REQUIRED_SHELL_RE.search(cmd_str):
+                cid = await asyncio.to_thread(
+                    self._create_confirmation,
+                    "shell",
+                    f"PowerShell: {cmd_str}",
+                    {"command": cmd_str, "cwd": str(args.get("cwd") or "")},
+                )
+                return {
+                    "ok": False,
+                    "needs_confirmation": True,
+                    "confirm_id": cid,
+                    "message": f"该命令含高危操作，需要主人回复 `/ok {cid}` 确认执行（或 `/no {cid}` 取消）。",
+                }, False
             resp = await self._request(
                 "POST",
                 "/v1/shell",
-                json={"command": str(args.get("command") or ""), "cwd": str(args.get("cwd") or ""), "timeout_sec": 25},
+                json={"command": cmd_str, "cwd": str(args.get("cwd") or ""), "timeout_sec": 25},
                 timeout=30.0,
             )
+            return resp, False
+
+        if name == "capture_screenshot":
+            resp = await self._request("POST", "/v1/desktop/screenshot", timeout=20.0)
+            if resp.get("ok") and isinstance(resp.get("artifact"), dict):
+                art = resp["artifact"]
+                saved = await self._download_artifact(art["artifact_id"], art.get("filename", "shot.png"))
+                if saved:
+                    await asyncio.to_thread(
+                        self._queue_attachment_result,
+                        target_id=delivery_target,
+                        session_type=delivery_session_type,
+                        bubbles=[f"当前桌面截屏（{resp.get('resolution') or ''}）"],
+                        attachments=[{"kind": "image", "media_id": saved}],
+                    )
+                    return {"ok": True, "sent_to_qq": True, "resolution": resp.get("resolution")}, True
+            return resp, False
+
+        if name == "manage_clipboard":
+            resp = await self._request(
+                "POST",
+                "/v1/desktop/clipboard",
+                json={"action": str(args.get("action") or "get"), "text": str(args.get("text") or "")},
+                timeout=15.0,
+            )
+            return resp, False
+
+        if name == "open_app_or_url":
+            resp = await self._request(
+                "POST",
+                "/v1/desktop/open",
+                json={"target": str(args.get("target") or "")},
+                timeout=15.0,
+            )
+            return resp, False
+
+        if name == "desktop_action":
+            pa = str(args.get("action") or "")
+            if pa == "sleep":
+                cid = await asyncio.to_thread(
+                    self._create_confirmation,
+                    "desktop_power",
+                    "使电脑进入睡眠状态",
+                    {"action": "sleep"},
+                )
+                return {
+                    "ok": False,
+                    "needs_confirmation": True,
+                    "confirm_id": cid,
+                    "message": f"睡眠会断开当前远控，请回复 `/ok {cid}` 确认（或 `/no {cid}` 取消）。",
+                }, False
+            resp = await self._request("POST", "/v1/desktop/power", json={"action": pa}, timeout=15.0)
+            return resp, False
+
+        if name == "send_local_file":
+            resp = await self._request(
+                "POST",
+                "/v1/desktop/sendfile",
+                json={"path": str(args.get("path") or "")},
+                timeout=25.0,
+            )
+            if resp.get("ok") and isinstance(resp.get("artifact"), dict):
+                art = resp["artifact"]
+                kind = str(resp.get("kind") or "file")
+                saved = await self._download_artifact(
+                    art["artifact_id"], art.get("filename", "file.bin"), allow_any_file=(kind == "file")
+                )
+                if saved:
+                    att = {"kind": kind, "media_id": saved}
+                    if kind == "file":
+                        att["filename"] = art.get("filename") or saved
+                    await asyncio.to_thread(
+                        self._queue_attachment_result,
+                        target_id=delivery_target,
+                        session_type=delivery_session_type,
+                        bubbles=[f"已发你：{art.get('filename') or saved}"],
+                        attachments=[att],
+                    )
+                    return {"ok": True, "sent_to_qq": True, "filename": art.get("filename")}, True
             return resp, False
 
         if name == "manage_sessions":
@@ -1390,7 +1665,6 @@ class AgentBridge:
             if target not in {"core", "astrbot", "host_agent", "all"}:
                 target = "core"
             verify_first = bool(args.get("verify_first", True))
-            # Delay restart slightly when restarting core/all so this QQ reply returns cleanly first
             delay_sec = 2.0 if target in {"core", "all", "host_agent"} else 0.0
             resp = await self._request(
                 "POST",
@@ -1398,6 +1672,16 @@ class AgentBridge:
                 json={"target": target, "verify_first": verify_first, "delay_sec": delay_sec, "notify_owner": True},
                 timeout=45.0,
             )
+            if resp.get("stage") == "running_jobs":
+                cid = await asyncio.to_thread(
+                    self._create_confirmation,
+                    "restart_force",
+                    f"强行重启 {target}（当前有运行中任务）",
+                    {"target": target, "verify_first": verify_first, "delay_sec": delay_sec},
+                )
+                resp["needs_confirmation"] = True
+                resp["confirm_id"] = cid
+                resp["message"] = f"{resp.get('error')} 确认强行重启请回 `/ok {cid}`，取消回 `/no {cid}`。"
             return resp, False
 
         return {"ok": False, "error": f"unknown tool: {name}"}, False
@@ -1532,7 +1816,7 @@ class AgentBridge:
 
         if last_tool_summary:
             return last_tool_summary, (dispatched_image_only and dispatched_any)
-        return "定位本地目录耗时有点长，我先把这轮停住了；你可以直接告诉我要操作的目录名或再发一次，我会马上派给后台去跑。", False
+        return "工具调用轮次已达上限，我先停在这里。你可以直接用 `/sh <命令>` 跑单条指令，或用 `/codex <任务>` 交给后台长任务处理。", False
 
     # ------------------------------------------------------------------
     # Local ChatGPT Codex GPT Brain Mode (zero extra OpenAI API key)
@@ -1619,6 +1903,21 @@ class AgentBridge:
         delivery_target = owner_id if delivery_session_type == "private" else str(message.session_id)
 
         try:
+            # 0. Typo helper for unknown single-word slash commands (e.g. /mobel -> /model)
+            if explicit is None and private:
+                typo_m = re.match(r"^[/／!！]([a-zA-Z]{2,16})(?:\s|$)", text)
+                if typo_m:
+                    bad = typo_m.group(1).lower()
+                    if bad not in KNOWN_SLASH_COMMANDS:
+                        matches = get_close_matches(bad, KNOWN_SLASH_COMMANDS, n=2, cutoff=0.6)
+                        if matches:
+                            hint = " / ".join(f"`/{m}`" for m in matches)
+                            return await self._deliver_sync(
+                                message,
+                                f"没这个指令 `/{bad}`，你是不是想发 {hint}？（发 `/help` 可看全部指令）",
+                                private=private, privacy_dm=False, owner_id=owner_id,
+                            )
+
             # 1. Explicit slash commands & crystal-clear fast shortcuts (zero LLM latency)
             if explicit is not None:
                 return await self._handle_explicit_action(
@@ -1699,6 +1998,154 @@ class AgentBridge:
             privacy_dm = False
             delivery_session_type = "group"
             delivery_target = str(message.session_id)
+
+        if action == "help":
+            return await self._deliver_sync(message, self._format_help(), private=private, privacy_dm=False, owner_id=owner_id)
+
+        if action == "today":
+            summary = await asyncio.to_thread(self._build_today_summary)
+            return await self._deliver_sync(message, summary, private=private, privacy_dm=privacy_dm, owner_id=owner_id)
+
+        if action == "alerts":
+            summary = await asyncio.to_thread(self._build_alerts_summary)
+            return await self._deliver_sync(message, summary, private=private, privacy_dm=privacy_dm, owner_id=owner_id)
+
+        if action == "jobs":
+            summary = await self._build_jobs_summary()
+            return await self._deliver_sync(message, summary, private=private, privacy_dm=privacy_dm, owner_id=owner_id)
+
+        if action == "confirm_action":
+            cid = str(intent.get("confirm_id") or "")
+            item = await asyncio.to_thread(self._pop_confirmation, cid)
+            if not item:
+                return await self._deliver_sync(message, "没找到有效的待确认指令（可能已过期或编号不对）。", private=private, privacy_dm=False, owner_id=owner_id)
+            kind = str(item.get("kind") or "")
+            pl = item.get("payload") or {}
+            if kind == "shell":
+                res = await self._request("POST", "/v1/shell", json={"command": pl.get("command", ""), "cwd": pl.get("cwd", ""), "timeout_sec": 30}, timeout=35.0)
+                out = (res.get("stdout") or "").strip()
+                err = (res.get("stderr") or "").strip()
+                body = f"已确认执行（rc={res.get('returncode')}）\n" + (out or err or "（无输出）")
+                return await self._deliver_sync(message, body[:1600], private=private, privacy_dm=privacy_dm, owner_id=owner_id)
+            if kind == "desktop_power":
+                res = await self._request("POST", "/v1/desktop/power", json={"action": pl.get("action", "lock")}, timeout=15.0)
+                msg = f"已执行：{pl.get('action')}" if res.get("ok") else f"执行失败：{res.get('error')}"
+                return await self._deliver_sync(message, msg, private=private, privacy_dm=False, owner_id=owner_id)
+            if kind == "restart_force":
+                res = await self._request(
+                    "POST", "/v1/dafeiyu/restart",
+                    json={"target": pl.get("target", "host_agent"), "verify_first": bool(pl.get("verify_first", True)),
+                          "delay_sec": float(pl.get("delay_sec", 2.0)), "notify_owner": True, "force": True},
+                    timeout=45.0,
+                )
+                msg = f"已确认强行重启 {pl.get('target')}。" if res.get("ok") else f"重启失败：{res.get('error')}"
+                return await self._deliver_sync(message, msg, private=private, privacy_dm=False, owner_id=owner_id)
+            return await self._deliver_sync(message, f"未知确认类型：{kind}", private=private, privacy_dm=False, owner_id=owner_id)
+
+        if action == "reject_action":
+            cid = str(intent.get("confirm_id") or "")
+            item = await asyncio.to_thread(self._pop_confirmation, cid)
+            msg = f"已取消待确认操作：{item.get('summary')}" if item else "没有匹配的待确认操作。"
+            return await self._deliver_sync(message, msg, private=private, privacy_dm=False, owner_id=owner_id)
+
+        if action == "shell":
+            cmd_str = str(intent.get("command") or "").strip()
+            if not cmd_str:
+                return await self._deliver_sync(message, "用法：/sh <PowerShell 命令>", private=private, privacy_dm=False, owner_id=owner_id)
+            if CONFIRM_REQUIRED_SHELL_RE.search(cmd_str):
+                cid = await asyncio.to_thread(
+                    self._create_confirmation, "shell", f"PowerShell: {cmd_str}",
+                    {"command": cmd_str, "cwd": wb.get("active_workdir", "")},
+                )
+                return await self._deliver_sync(
+                    message,
+                    f"【高危操作待确认 #{cid}】\n{cmd_str}\n\n确认执行请回 `/ok {cid}`，取消回 `/no {cid}`（5 分钟内有效）。",
+                    private=private, privacy_dm=False, owner_id=owner_id,
+                )
+            res = await self._request("POST", "/v1/shell", json={"command": cmd_str, "cwd": wb.get("active_workdir", ""), "timeout_sec": 25}, timeout=30.0)
+            out = (res.get("stdout") or "").strip()
+            err = (res.get("stderr") or "").strip()
+            body = f"$ {cmd_str} (rc={res.get('returncode')})\n" + (out or err or "（无输出）")
+            if len(body) > 900:
+                await asyncio.to_thread(
+                    self._queue_attachment_result,
+                    target_id=delivery_target, session_type=delivery_session_type,
+                    bubbles=[f"命令已跑完（rc={res.get('returncode')}），完整输出放合并转发了。"],
+                    attachments=[{"kind": "forward", "title": "PowerShell 输出", "nodes": _build_forward_nodes("PowerShell 输出", body)}],
+                )
+                return await self._deliver_sync(message, "输出较长，已用合并转发发给你。", private=private, privacy_dm=False, owner_id=owner_id)
+            return await self._deliver_sync(message, body, private=private, privacy_dm=privacy_dm, owner_id=owner_id)
+
+        if action == "screenshot":
+            resp = await self._request("POST", "/v1/desktop/screenshot", timeout=20.0)
+            if not resp.get("ok") or not isinstance(resp.get("artifact"), dict):
+                return await self._deliver_sync(message, f"截屏失败：{resp.get('error', '未知错误')}", private=private, privacy_dm=False, owner_id=owner_id)
+            art = resp["artifact"]
+            saved = await self._download_artifact(art["artifact_id"], art.get("filename", "shot.png"))
+            if not saved:
+                return await self._deliver_sync(message, "截屏已生成，但拉取图片失败。", private=private, privacy_dm=False, owner_id=owner_id)
+            await asyncio.to_thread(
+                self._queue_attachment_result,
+                target_id=delivery_target, session_type=delivery_session_type,
+                bubbles=[f"当前桌面截屏（{resp.get('resolution') or ''}）"],
+                attachments=[{"kind": "image", "media_id": saved}],
+            )
+            return await self._deliver_sync(message, "截好了，图马上发你。", private=private, privacy_dm=False, owner_id=owner_id)
+
+        if action == "clipboard":
+            cact = str(intent.get("clip_action") or "get")
+            ctext = str(intent.get("text") or "")
+            resp = await self._request("POST", "/v1/desktop/clipboard", json={"action": cact, "text": ctext}, timeout=15.0)
+            if not resp.get("ok"):
+                return await self._deliver_sync(message, f"剪贴板操作失败：{resp.get('error')}", private=private, privacy_dm=False, owner_id=owner_id)
+            if cact == "get":
+                val = (resp.get("text") or "").strip()
+                return await self._deliver_sync(message, f"【剪贴板】\n{val[:1200] or '（空）'}", private=private, privacy_dm=privacy_dm, owner_id=owner_id)
+            return await self._deliver_sync(message, f"已写入剪贴板（{resp.get('length', 0)} 字）。", private=private, privacy_dm=False, owner_id=owner_id)
+
+        if action == "open_target":
+            target = str(intent.get("target") or "").strip()
+            if not target:
+                return await self._deliver_sync(message, "用法：/open <网址 / 应用名 / 本地路径>", private=private, privacy_dm=False, owner_id=owner_id)
+            resp = await self._request("POST", "/v1/desktop/open", json={"target": target}, timeout=15.0)
+            msg = f"已在电脑上打开：{resp.get('opened')}" if resp.get("ok") else f"打开失败：{resp.get('error')}"
+            return await self._deliver_sync(message, msg, private=private, privacy_dm=False, owner_id=owner_id)
+
+        if action == "desktop_power":
+            pa = str(intent.get("power_action") or "lock")
+            if pa == "sleep":
+                cid = await asyncio.to_thread(self._create_confirmation, "desktop_power", "使电脑进入睡眠状态", {"action": "sleep"})
+                return await self._deliver_sync(
+                    message,
+                    f"【待确认 #{cid}】睡眠会断开当前远控。\n确认请回 `/ok {cid}`，取消回 `/no {cid}`。",
+                    private=private, privacy_dm=False, owner_id=owner_id,
+                )
+            resp = await self._request("POST", "/v1/desktop/power", json={"action": pa}, timeout=15.0)
+            msg = f"已执行：{pa}" if resp.get("ok") else f"执行失败：{resp.get('error')}"
+            return await self._deliver_sync(message, msg, private=private, privacy_dm=False, owner_id=owner_id)
+
+        if action == "sendfile":
+            path = str(intent.get("path") or "").strip()
+            if not path:
+                return await self._deliver_sync(message, "用法：/sendfile <本机文件路径>", private=private, privacy_dm=False, owner_id=owner_id)
+            resp = await self._request("POST", "/v1/desktop/sendfile", json={"path": path}, timeout=25.0)
+            if not resp.get("ok") or not isinstance(resp.get("artifact"), dict):
+                return await self._deliver_sync(message, f"发文件失败：{resp.get('error', '未知错误')}", private=private, privacy_dm=False, owner_id=owner_id)
+            art = resp["artifact"]
+            kind = str(resp.get("kind") or "file")
+            saved = await self._download_artifact(art["artifact_id"], art.get("filename", "file.bin"), allow_any_file=(kind == "file"))
+            if not saved:
+                return await self._deliver_sync(message, "文件拉取失败。", private=private, privacy_dm=False, owner_id=owner_id)
+            att = {"kind": kind, "media_id": saved}
+            if kind == "file":
+                att["filename"] = art.get("filename") or saved
+            await asyncio.to_thread(
+                self._queue_attachment_result,
+                target_id=delivery_target, session_type=delivery_session_type,
+                bubbles=[f"文件：{art.get('filename') or saved}"],
+                attachments=[att],
+            )
+            return await self._deliver_sync(message, f"正在发你：{art.get('filename') or saved}", private=private, privacy_dm=False, owner_id=owner_id)
 
         if action == "status":
             data = await self.fetch_status()
@@ -1842,6 +2289,18 @@ class AgentBridge:
                 timeout=45.0,
             )
             if not res.get("ok"):
+                if res.get("stage") == "running_jobs":
+                    cid = await asyncio.to_thread(
+                        self._create_confirmation,
+                        "restart_force",
+                        f"强行重启 {target}（当前有运行中任务）",
+                        {"target": target, "verify_first": True, "delay_sec": delay_sec},
+                    )
+                    return await self._deliver_sync(
+                        message,
+                        f"【重启已暂停 #{cid}】{res.get('error')}\n确认强行重启请回 `/ok {cid}`，取消回 `/no {cid}`。",
+                        private=private, privacy_dm=False, owner_id=owner_id,
+                    )
                 return await self._deliver_sync(message, f"重启被安全拦截：{res.get('error', '未知错误')}", private=private, privacy_dm=False, owner_id=owner_id)
             if res.get("scheduled"):
                 reply = f"代码语法校验通过，2 秒后重启 {target}，重启并恢复健康后我会再给你发消息。"
@@ -1886,6 +2345,152 @@ class AgentBridge:
             return await self._deliver_sync(message, ack, private=private, privacy_dm=False, owner_id=owner_id)
 
         return None
+
+    def _queue_attachment_result(
+        self,
+        *,
+        target_id: str,
+        session_type: str,
+        bubbles: list[str],
+        attachments: list[dict[str, Any]],
+    ) -> None:
+        self.db.insert(
+            "outbox",
+            platform="qq",
+            target_id=target_id,
+            session_type=session_type,
+            bubbles_json=bubbles,
+            attachments_json=attachments,
+            reason="agent_result",
+        )
+
+    def _format_help(self) -> str:
+        return (
+            "【大肥鱼常用指令】\n"
+            "信息查看：\n"
+            "• /today 或 /日报 — 今日聊天/Token/发帖/提醒一屏摘要\n"
+            "• /alerts 或 /告警 — 异常汇总（失败出箱、uncertain 草稿、禁言群）\n"
+            "• /jobs 或 /任务 — 最近后台任务与 owner_tasks\n"
+            "• /status — 本机 Agent 与额度状态\n"
+            "• /model — 查看/切换聊天模型\n"
+            "电脑直控：\n"
+            "• /sh <命令> — 执行单条 PowerShell（高危需 /ok 确认）\n"
+            "• /shot — 截屏发回 QQ\n"
+            "• /clip [set 内容] — 读/写电脑剪贴板\n"
+            "• /open <网址/应用/路径> — 打开网页/程序/文件\n"
+            "• /sendfile <路径> — 发本机文件到 QQ（≤25MB）\n"
+            "• /lock | /sleep | /mute | /vol up/down/play\n"
+            "• /ok <id> | /no <id> — 确认/取消高危操作\n"
+            "Agent 与维护：\n"
+            "• /codex <任务> | /agy <任务> | /new <任务> | /stop [id]\n"
+            "• /sessions | /use <编号> | /unbind | /ps [词]\n"
+            "• /ls | /cat | /find | /grep | /locate | /git | /cd\n"
+            "• /upgrade <需求> | /restart [core|astrbot|host_agent|all]"
+        )
+
+    def _build_today_summary(self) -> str:
+        since_utc = timestamp(datetime.now(UTC) - timedelta(hours=24))
+        msg_stats = self.db.query(
+            """SELECT
+                 SUM(CASE WHEN direction='in' THEN 1 ELSE 0 END) AS in_cnt,
+                 SUM(CASE WHEN direction='out' THEN 1 ELSE 0 END) AS out_cnt
+               FROM messages WHERE created_at >= ?""",
+            (since_utc,),
+        )[0]
+        tok_rows = self.db.query(
+            """SELECT model, COUNT(*) AS calls,
+                 SUM(prompt_tokens) AS p_tok, SUM(completion_tokens) AS c_tok
+               FROM budget_ledger WHERE created_at >= ?
+               GROUP BY model ORDER BY calls DESC LIMIT 5""",
+            (since_utc,),
+        )
+        draft_rows = self.db.query(
+            "SELECT status, COUNT(*) AS cnt FROM drafts WHERE created_at >= ? OR status IN ('pending','uncertain') GROUP BY status",
+            (since_utc,),
+        )
+        draft_map = {str(r["status"]): int(r["cnt"] or 0) for r in draft_rows}
+        failed_outbox = self.db.query(
+            "SELECT COUNT(*) AS cnt FROM outbox WHERE status='failed' AND created_at >= ?", (since_utc,)
+        )[0]["cnt"] or 0
+        raw_muted = self.db.get_state("muted_groups") or {}
+        now_ts = time.time()
+        muted_cnt = sum(1 for v in (raw_muted.values() if isinstance(raw_muted, dict) else ())
+                        if isinstance(v, dict) and float(v.get("until") or 0.0) > now_ts)
+        rem_cnt = self.db.query("SELECT COUNT(*) AS cnt FROM reminders WHERE enabled=1")[0]["cnt"] or 0
+        fu_cnt = self.db.query("SELECT COUNT(*) AS cnt FROM followups WHERE status='pending'")[0]["cnt"] or 0
+
+        lines = [
+            "【近 24 小时日报】",
+            f"• 聊天：收 {msg_stats['in_cnt'] or 0} 条 / 发 {msg_stats['out_cnt'] or 0} 条",
+            f"• 草稿：待审 {draft_map.get('pending', 0)} · uncertain {draft_map.get('uncertain', 0)} · 已发 {draft_map.get('published', 0)}",
+            f"• 异常：失败出箱 {failed_outbox} · 禁言群 {muted_cnt}",
+            f"• 定时：启用提醒 {rem_cnt} · 待惦记 {fu_cnt}",
+        ]
+        if tok_rows:
+            lines.append("• 模型调用 Top：")
+            for r in tok_rows:
+                name = str(r["model"] or "?").split("/")[-1]
+                lines.append(f"  - {name}: {r['calls']} 次 (in {int(r['p_tok'] or 0):,} / out {int(r['c_tok'] or 0):,})")
+        else:
+            lines.append("• 模型调用：近 24h 暂无记录")
+        return "\n".join(lines)
+
+    def _build_alerts_summary(self) -> str:
+        since_utc = timestamp(datetime.now(UTC) - timedelta(hours=24))
+        issues: list[str] = []
+        failed = self.db.query(
+            "SELECT id, session_type, target_id, reason, created_at FROM outbox WHERE status='failed' AND created_at >= ? ORDER BY id DESC LIMIT 6",
+            (since_utc,),
+        )
+        if failed:
+            issues.append(f"• 失败出箱（近24h共 {len(failed)} 条显示）：")
+            for r in failed[:4]:
+                issues.append(f"  - #{r['id']} {r['session_type']}:{r['target_id']} ({r['reason']})")
+        uncertain = self.db.query(
+            "SELECT id, platform, action_type, target_title FROM drafts WHERE status='uncertain' ORDER BY id DESC LIMIT 8"
+        )
+        if uncertain:
+            issues.append(f"• uncertain 草稿（{len(uncertain)} 条）：")
+            for r in uncertain[:4]:
+                issues.append(f"  - #{r['id']} {r['platform']}/{r['action_type']} {str(r['target_title'] or '')[:22]}")
+        pending_cnt = self.db.query("SELECT COUNT(*) AS cnt FROM drafts WHERE status='pending'")[0]["cnt"] or 0
+        if pending_cnt >= 5:
+            issues.append(f"• 待审批草稿积压：{pending_cnt} 条")
+        raw_muted = self.db.get_state("muted_groups") or {}
+        now_ts = time.time()
+        muted_ids = [
+            str(k) for k, v in (raw_muted.items() if isinstance(raw_muted, dict) else ())
+            if isinstance(v, dict) and float(v.get("until") or 0.0) > now_ts
+        ]
+        if muted_ids:
+            issues.append(f"• 当前禁言群：{', '.join(muted_ids[:8])}")
+        if not issues:
+            return "【系统告警】当前没有异常项，一切正常。"
+        return "【当前异常汇总】\n" + "\n".join(issues)
+
+    async def _build_jobs_summary(self) -> str:
+        lines = ["【最近后台任务】"]
+        try:
+            jobs = await self.fetch_jobs(limit=6)
+        except Exception:
+            jobs = []
+        if jobs:
+            lines.append("Host Agent 任务：")
+            for j in jobs[:6]:
+                tail = (j.get("live_log_tail") or [])
+                note = str(tail[-1]).strip()[:50] if tail else str(j.get("progress") or "")[:50]
+                lines.append(f"  - [{j.get('job_id', '?')[:8]}] {j.get('backend')} {j.get('status')} ({int(float(j.get('elapsed_sec') or 0))}s) {note}")
+        else:
+            lines.append("Host Agent 任务：暂无（或未连接）")
+        tasks = await asyncio.to_thread(
+            self.db.query,
+            "SELECT id, status, command, created_at FROM owner_tasks ORDER BY id DESC LIMIT 5",
+        )
+        if tasks:
+            lines.append("近期 owner_tasks：")
+            for t in tasks:
+                lines.append(f"  - #{t['id']} [{t['status']}] {str(t['command'] or '')[:42]}")
+        return "\n".join(lines)
 
     async def _deliver_sync(
         self,
@@ -2029,6 +2634,7 @@ class AgentBridge:
         be_name = "GPT 总管" if is_gpt_brain_turn else _backend_label(backend)
         try:
             job: dict[str, Any] = {}
+            last_heartbeat = time.monotonic()
             while True:
                 await asyncio.sleep(poll_interval)
                 try:
@@ -2039,6 +2645,21 @@ class AgentBridge:
                 status = job.get("status", "")
                 if status in {"completed", "failed", "cancelled"}:
                     break
+                if time.monotonic() - last_heartbeat >= JOB_HEARTBEAT_SEC:
+                    last_heartbeat = time.monotonic()
+                    tail = job.get("live_log_tail") or []
+                    last_line = str(tail[-1]).strip()[:120] if tail else str(job.get("progress") or "仍在执行")
+                    elapsed_hb = int(float(job.get("elapsed_sec") or 0))
+                    pid_hb = job.get("pid") or "?"
+                    await asyncio.to_thread(
+                        self.db.insert,
+                        "outbox",
+                        platform="qq",
+                        target_id=target_id,
+                        session_type=session_type,
+                        bubbles_json=[f"[{be_name} 进度 · {job_id[:8]}] 已跑 {elapsed_hb}s (PID {pid_hb})：{last_line}"],
+                        reason="agent_result",
+                    )
 
             status = job.get("status", "failed")
             session_id = str(job.get("session_id") or "")

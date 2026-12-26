@@ -1097,12 +1097,18 @@ if astrbot is not None:
                 if isinstance(att, dict) and att.get("kind") == "image"
                 and re.fullmatch(r"[A-Za-z0-9_-]{4,64}\.(?:png|jpg|jpeg|webp|gif|bmp)", str(att.get("media_id") or "").strip(), re.I)
             ]
+            file_attachments = [
+                att for att in attachments
+                if isinstance(att, dict) and att.get("kind") == "file"
+                and re.fullmatch(r"[A-Za-z0-9_.-]{4,80}", str(att.get("media_id") or "").strip())
+                and ".." not in str(att.get("media_id") or "")
+            ]
             forward_bundles = [
                 att for att in attachments
                 if isinstance(att, dict) and att.get("kind") == "forward"
                 and isinstance(att.get("nodes"), list) and att.get("nodes")
             ]
-            if not bubbles and not image_media_ids and not forward_bundles:
+            if not bubbles and not image_media_ids and not file_attachments and not forward_bundles:
                 raise ValueError("empty or invalid outbox message")
             if platform == "qzone":
                 return await self.publish_qzone("\n".join(bubbles), item["ugc_right"], item["qq"])
@@ -1154,6 +1160,26 @@ if astrbot is not None:
                     await sender_pacer.send(send_before_expiry, call_action, action, message=segments,
                                             expires_at=item.get("expires_at"), deliverable=guard, **params)
                     sent_bubbles += 1
+                for fatt in file_attachments:
+                    media_id = str(fatt.get("media_id") or "").strip()
+                    display_name = Path(str(fatt.get("filename") or media_id)).name[:120]
+                    resp = await self.client.get(f"/api/v1/agent/media/{media_id}")
+                    resp.raise_for_status()
+                    temp_dir = Path("/AstrBot/data/temp")
+                    temp_dir.mkdir(parents=True, exist_ok=True)
+                    tmp_file = temp_dir / f"sendfile_{media_id}"
+                    tmp_file.write_bytes(resp.content)
+                    try:
+                        upload_act = "upload_private_file" if item["session_type"] == "private" else "upload_group_file"
+                        await sender_pacer.send(
+                            send_before_expiry, call_action, upload_act,
+                            file=str(tmp_file), name=display_name,
+                            expires_at=item.get("expires_at"), deliverable=guard, **params,
+                        )
+                        sent_bubbles += 1
+                    finally:
+                        with suppress(OSError):
+                            tmp_file.unlink()
                 for bundle in forward_bundles:
                     uin = bot_qq if bot_qq.isdigit() else "849697616"
                     nodes = []

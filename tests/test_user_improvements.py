@@ -275,3 +275,90 @@ def test_group_has_reason_skips_addressed_elsewhere_and_at_other(config, db):
     m_at = IncomingMessage("qq", "g1", "u1", "@某群友 晚上吃什么？", session_type="group")
     assert brain._group_has_reason(m_else) is False
     assert brain._group_has_reason(m_at) is False
+
+
+def test_agent_commands_confirmation_expiry_and_typo(config, db):
+    from core.agent_bridge import AgentBridge
+
+    config.save_config({"owner": {"qq_id": "owner"}, "agent_bridge": {"enabled": True, "base_url": "http://host.test"}})
+    seen = []
+
+    def handler(request: httpx.Request):
+        seen.append((request.method, request.url.path))
+        if request.url.path == "/v1/shell":
+            return httpx.Response(200, json={"ok": True, "returncode": 0, "stdout": "done", "stderr": ""})
+        if request.url.path == "/v1/jobs":
+            return httpx.Response(200, json={"ok": True, "jobs": []})
+        return httpx.Response(200, json={"ok": True})
+
+    bridge = AgentBridge(config, db, transport=httpx.MockTransport(handler))
+
+    # Stale workbench session (>6h) auto-expires when no job is running
+    db.set_state("agent_workbench", {
+        "active_backend": "antigravity",
+        "active_session_id": "old-sess-123",
+        "active_session_title": "旧课件",
+        "running_jobs": {},
+        "updated_at": (datetime.now(UTC) - timedelta(hours=10)).isoformat(),
+    })
+    wb = bridge.get_workbench()
+    assert wb["active_session_id"] == ""
+    assert "自动解绑" in wb.get("expired_session_notice", "")
+
+    # /help, /today, /alerts, /jobs, /mobel typo hint
+    for cmd_text, needle in (
+        ("/help", "大肥鱼常用指令"),
+        ("/today", "近 24 小时日报"),
+        ("/alerts", "异常"),
+        ("/jobs", "最近后台任务"),
+        ("/mobel", "/model"),
+    ):
+        res = asyncio.run(bridge.maybe_handle_owner_message(
+            IncomingMessage("qq", "owner", "owner", cmd_text, session_type="private")
+        ))
+        assert res and needle in "\n".join(res["bubbles"]), f"{cmd_text} -> {res}"
+
+    # High-risk /sh requires /ok <id> confirmation before calling /v1/shell
+    r_warn = asyncio.run(bridge.maybe_handle_owner_message(
+        IncomingMessage("qq", "owner", "owner", "/sh Remove-Item foo.txt", session_type="private")
+    ))
+    text_warn = "\n".join(r_warn["bubbles"])
+    assert "待确认 #" in text_warn
+    assert not any(p == "/v1/shell" for _, p in seen)
+    import re as _re
+    cid = _re.search(r"#([a-f0-9]{6})", text_warn).group(1)
+    r_ok = asyncio.run(bridge.maybe_handle_owner_message(
+        IncomingMessage("qq", "owner", "owner", f"/ok {cid}", session_type="private")
+    ))
+    assert "已确认执行" in "\n".join(r_ok["bubbles"])
+    assert any(p == "/v1/shell" for _, p in seen)
+
+
+def test_owner_alerts_and_new_console_panels(tmp_path):
+    from core.life_loop import LifeLoop
+
+    app = create_app(data_dir=tmp_path / "data", start_loop=False)
+    with TestClient(app) as client:
+        db = app.state.db
+        config = app.state.config
+        config.save_config({"owner": {"qq_id": "owner"}, "life_loop": {"timezone": "Asia/Shanghai"}})
+        item_id = db.insert("outbox", platform="qq", target_id="123", session_type="private",
+                            bubbles_json=["hi"], reason="greeting_morning", status="failed")
+        db.insert("drafts", platform="bilibili", action_type="original_post", target_title="test", content="test body", status="uncertain")
+        db.set_state("muted_groups", {"999": {"until": time.time() + 3600, "reason": "ban"}})
+        db.insert("messages", session_id="s1", platform="qq", sender_id="u1", direction="in", content="你好")
+        db.insert("budget_ledger", model="deepseek-flash", tier="t2_chat", task_type="chat",
+                  prompt_tokens=100, completion_tokens=20, credits_used=0.5)
+
+        loop = LifeLoop(config, db, BudgetGovernor(config, db))
+        assert loop.check_and_alert_owner() is True
+        assert loop.check_and_alert_owner() is False  # deduped
+
+        assert client.get("/api/v1/console/messages?q=你好").json()["items"]
+        assert client.get("/api/v1/console/budget/ledger?days=7").json()["by_model"]
+        ob = client.get("/api/v1/console/outbox").json()
+        assert ob["muted_groups"][0]["group_id"] == "999"
+        assert client.post(f"/api/v1/console/outbox/{item_id}/retry").json()["ok"] is True
+        assert db.get("outbox", item_id)["status"] == "pending"
+        assert client.post("/api/v1/console/muted_groups/999/unmute").json()["ok"] is True
+        assert client.post("/api/v1/console/agent/unbind").json()["ok"] is True

@@ -41,6 +41,10 @@ dialog{color:inherit;width:min(94vw,450px);max-height:90vh;overflow:auto}dialog:
 <button data-tab="accounts">账号登录与状态</button>
 <button data-tab="command">指挥台、早晚安与每日任务</button>
 <button data-tab="memory">记忆、进化与表情包</button>
+<button data-tab="messages">聊天记录检索</button>
+<button data-tab="ledger">Token 账本</button>
+<button data-tab="agent">Agent 工作台</button>
+<button data-tab="outbox">禁言群与出箱</button>
 </nav>
 <section id="overview" class="stack" aria-label="总览与时间轴">
 <div class="grid">
@@ -109,6 +113,29 @@ dialog{color:inherit;width:min(94vw,450px);max-height:90vh;overflow:auto}dialog:
 <article class="card"><h2>主人补充记忆</h2><form id="note"><label class="wide">标题<input name="title"></label><label class="wide">记忆内容<textarea name="summary" required></textarea></label><button class="primary">保存记忆</button></form></article></div>
 <article class="card"><h2>新学语料与梗审核池</h2><ul id="pending" class="list"></ul></article>
 <article class="card"><div class="row"><h2 class="wide">表情包库</h2><button id="sticker-autotag">用 glm-5.3-flash 自动识图打标</button></div><ul id="sticker-list" class="list"></ul></article>
+</section>
+<section id="messages" class="stack" aria-label="聊天记录检索" hidden>
+<article class="card"><h2>聊天记录 &amp; 诊断检索</h2>
+<form id="msg-search"><label>会话 ID<input name="session_id" list="msg-sessions" placeholder="全部会话"></label><datalist id="msg-sessions"></datalist>
+<label>方向<select name="direction"><option value="all">全部</option><option value="in">收到</option><option value="out">发出</option></select></label>
+<label class="wide">关键词 / 元数据<input name="q" type="search" placeholder="正文、昵称、模型名、sticker"></label>
+<button class="primary">检索</button></form>
+<ul id="msg-list" class="list"></ul></article>
+</section>
+<section id="ledger" class="stack" aria-label="Token 账本" hidden>
+<article class="card"><div class="row"><h2 class="wide">Token / 模型账本</h2><select id="ledger-days"><option value="7">近 7 天</option><option value="14" selected>近 14 天</option><option value="30">近 30 天</option></select><button id="ledger-refresh">刷新</button></div>
+<h3>按模型与任务汇总</h3><div class="table-wrap"><table><thead><tr><th>模型</th><th>层级 / 任务</th><th>次数</th><th>Prompt</th><th>Completion</th><th>Credits</th></tr></thead><tbody id="ledger-models"></tbody></table></div>
+<h3 class="toolbar">按天汇总</h3><div class="table-wrap"><table><thead><tr><th>日期</th><th>次数</th><th>Prompt</th><th>Completion</th><th>Credits</th></tr></thead><tbody id="ledger-days-body"></tbody></table></div></article>
+</section>
+<section id="agent" class="stack" aria-label="Agent 工作台" hidden>
+<article class="card"><div class="row"><h2 class="wide">Host Agent 状态与工作台</h2><button id="agent-refresh">刷新</button><button id="agent-unbind">解绑当前会话</button></div>
+<div id="agent-status-box" class="muted">等待连接 Host Agent…</div>
+<h3 class="toolbar">后台任务列表</h3><ul id="agent-jobs-list" class="list"></ul></article>
+</section>
+<section id="outbox" class="stack" aria-label="禁言群与出箱" hidden>
+<article class="card"><div class="row"><h2 class="wide">当前禁言群</h2><button id="outbox-refresh">刷新</button></div><ul id="muted-list" class="list"></ul></article>
+<article class="card"><div class="row"><h2 class="wide">出箱队列（outbox）</h2><select id="outbox-status"><option value="all">全部</option><option value="failed">失败</option><option value="pending">待发</option><option value="sent">已发</option><option value="cancelled">已取消</option></select></div>
+<ul id="outbox-list" class="list"></ul></article>
 </section>
 </main>
 <dialog id="qr">
@@ -718,12 +745,122 @@ async function loadRoutines() {
   });
 }
 
+async function loadMessages(payload = {}) {
+  const f = $("msg-search").elements;
+  const qs = new URLSearchParams({
+    session_id: (payload.session_id ?? f.session_id.value).trim(),
+    q: (payload.q ?? f.q.value).trim(),
+    direction: payload.direction ?? f.direction.value,
+    limit: "80",
+  });
+  const data = await api("/messages?" + qs);
+  $("msg-sessions").replaceChildren(...array(data.sessions).map(s => {
+    const opt = document.createElement("option");
+    opt.value = s.session_id;
+    opt.textContent = s.session_id + " (" + s.cnt + ")";
+    return opt;
+  }));
+  rows("msg-list", data.items, "无匹配消息", (li, item) => {
+    li.append(node("small", date(item.created_at) + " · " + item.session_id + " · " + (item.direction === "out" ? "发出" : "收到") + " · " + value(item.sender_name || item.sender_id), "muted"));
+    li.append(node("p", item.content || "（纯媒体/空文本）", "output"));
+    if (item.meta_json && item.meta_json !== "{}") {
+      const det = document.createElement("details");
+      det.append(node("summary", "诊断 meta_json"), node("pre", item.meta_json, "output"));
+      li.append(det);
+    }
+  });
+}
+
+async function loadLedger() {
+  const days = $("ledger-days").value || "14";
+  const data = await api("/budget/ledger?days=" + encodeURIComponent(days));
+  $("ledger-models").replaceChildren(...array(data.by_model).map(r => {
+    const tr = node("tr");
+    tr.append(node("td", r.model), node("td", r.tier + " / " + r.task_type),
+      node("td", String(r.calls)), node("td", String(r.prompt_tokens || 0)),
+      node("td", String(r.completion_tokens || 0)), node("td", String(r.credits_used || 0)));
+    return tr;
+  }));
+  $("ledger-days-body").replaceChildren(...array(data.by_day).map(r => {
+    const tr = node("tr");
+    tr.append(node("td", r.day), node("td", String(r.calls)),
+      node("td", String(r.prompt_tokens || 0)), node("td", String(r.completion_tokens || 0)),
+      node("td", String(r.credits_used || 0)));
+    return tr;
+  }));
+}
+
+async function loadAgentPanel() {
+  const st = await api("/agent/status");
+  const wb = st.workbench || {};
+  const box = $("agent-status-box");
+  const parts = [
+    node("p", (st.online ? "在线 · " : "离线 · ") + value(st.base_url)),
+    node("p", "绑定会话：" + (wb.active_session_id ? (wb.active_backend + " / " + value(wb.active_session_title || wb.active_session_id)) : "未绑定")),
+    node("p", "工作目录：" + value(wb.active_workdir || "默认")),
+  ];
+  if (st.host && st.host.quotas) {
+    parts.push(node("pre", JSON.stringify(st.host.quotas, null, 2), "output"));
+  }
+  box.replaceChildren(...parts);
+  const jr = await api("/agent/jobs?limit=20");
+  rows("agent-jobs-list", jr.jobs, "暂无任务", (li, j) => {
+    li.append(node("h3", "[" + String(j.job_id || "").slice(0, 8) + "] " + j.backend + " · " + j.status + " · " + Math.round(j.elapsed_sec || 0) + "s"));
+    li.append(node("p", String(j.prompt || "").slice(0, 140)));
+    const tail = array(j.live_log_tail);
+    if (tail.length) li.append(node("pre", tail.slice(-5).join("\n"), "output"));
+    if (["queued", "running"].includes(j.status)) {
+      li.append(action("取消任务", async () => {
+        await post("/agent/jobs/" + encodeURIComponent(j.job_id) + "/cancel");
+        await loadAgentPanel();
+        message("已发送取消请求");
+      }));
+    }
+  });
+}
+
+async function loadOutboxPanel() {
+  const st = $("outbox-status").value || "all";
+  const data = await api("/outbox?status=" + encodeURIComponent(st));
+  rows("muted-list", data.muted_groups, "当前无禁言群", (li, g) => {
+    const until = g.until ? new Date(g.until * 1000).toLocaleString("zh-CN") : "—";
+    li.append(node("span", "群 " + g.group_id + " · 至 " + until + " · " + value(g.reason)),
+      action("解除禁言", async () => {
+        await post("/muted_groups/" + encodeURIComponent(g.group_id) + "/unmute");
+        await loadOutboxPanel();
+        message("已解除群禁言");
+      }));
+  });
+  rows("outbox-list", data.items, "暂无记录", (li, item) => {
+    li.append(node("small", "#" + item.id + " · " + item.status + " · " + item.session_type + ":" + item.target_id + " · " + item.reason + " · " + date(item.created_at), "muted"));
+    li.append(node("p", String(item.bubbles_json || ""), "output"));
+    const btns = node("div", null, "row");
+    if (item.status === "failed" || item.status === "cancelled") {
+      btns.append(action("重新入队", async () => {
+        await post("/outbox/" + item.id + "/retry");
+        await loadOutboxPanel();
+        message("已重新入队");
+      }));
+    }
+    if (item.status === "pending" || item.status === "failed") {
+      btns.append(action("作废", async () => {
+        await post("/outbox/" + item.id + "/cancel");
+        await loadOutboxPanel();
+        message("已作废");
+      }));
+    }
+    li.append(btns);
+  });
+}
+
 async function refreshTab(report = false) {
   const overviewLoad = loadOverview();
   const work = {overview:() => [loadFeed()],accounts:() => [overviewLoad.catch(() => {}).then(loadAccounts)],
     diaries:() => [loadDiaries()], publishing:() => [loadPublishing(),loadOriginalPosts()],
     command:() => [loadReminders(),loadRoutines(),overviewLoad.then(renderGreetings)],
-    memory:() => [loadMemory(),loadPending(),loadStickers()]};
+    memory:() => [loadMemory(),loadPending(),loadStickers()],
+    messages:() => [loadMessages()], ledger:() => [loadLedger()],
+    agent:() => [loadAgentPanel()], outbox:() => [loadOutboxPanel()]};
   const results = await Promise.allSettled([overviewLoad,...work[tab]()]);
   const failures = [...new Set(results.filter(result => result.status === "rejected").map(result => result.reason.message))];
   if (failures.length) message(failures.join(" "),true);
@@ -853,6 +990,17 @@ for (const button of document.querySelectorAll("[data-greeting]")) button.addEve
     : result.skipped === "outside_greeting_window" ? "当前北京时间已超出该问候的发送时段。" : "这次没有生成合适的问候，已跳过。";
 }));
 submit($("search"),loadMemory);
+submit($("msg-search"),loadMessages);
+$("ledger-days").addEventListener("change",() => run(null,loadLedger));
+$("ledger-refresh").addEventListener("click",() => run($("ledger-refresh"),loadLedger));
+$("agent-refresh").addEventListener("click",() => run($("agent-refresh"),loadAgentPanel));
+$("agent-unbind").addEventListener("click",() => run($("agent-unbind"),async () => {
+  await post("/agent/unbind");
+  await loadAgentPanel();
+  message("已解绑当前 Agent 会话");
+}));
+$("outbox-status").addEventListener("change",() => run(null,loadOutboxPanel));
+$("outbox-refresh").addEventListener("click",() => run($("outbox-refresh"),loadOutboxPanel));
 submit($("note"),async payload => {
   if (!payload.summary) throw new Error("请填写记忆内容。");
   await post("/memory/note",payload);
