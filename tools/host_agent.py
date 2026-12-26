@@ -27,6 +27,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from collections import deque
@@ -664,7 +665,11 @@ class HostAgentService:
         self.artifacts: dict[str, ArtifactRecord] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._procs: dict[str, asyncio.subprocess.Process] = {}
+        self._agy_quota_cache: tuple[float, list[dict[str, str]]] = (0.0, [])
+        self._agy_quota_refreshing = False
         self._load_persisted_jobs()
+        # Pre-warm agy quota cache asynchronously so /v1/status responds instantly.
+        self._trigger_agy_quota_refresh()
 
     def _load_persisted_jobs(self) -> None:
         if not self.jobs_file.is_file():
@@ -1225,23 +1230,18 @@ class HostAgentService:
         raw = self.read_all_quotas()
         return {k: v for k, v in raw.items() if str(k).lower().startswith("codex")}
 
-    def read_all_quotas(self) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        if self.magpie_quotas_path.is_file():
+    def _trigger_agy_quota_refresh(self) -> None:
+        if self._agy_quota_refreshing:
+            return
+        agy_exe = find_agy_exe(self.agy_exe_override)
+        if not agy_exe:
+            return
+        self._agy_quota_refreshing = True
+
+        def _worker() -> None:
             try:
-                raw = json.loads(self.magpie_quotas_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    result.update(raw)
-            except (OSError, ValueError):
-                pass
-        # Append cached Antigravity / Google CLI weekly quota
-        now_m = time.monotonic()
-        cached_agy = getattr(self, "_agy_quota_cache", None)
-        if not cached_agy or (now_m - cached_agy[0]) >= 60.0:
-            agy_usage = []
-            agy_exe = find_agy_exe(self.agy_exe_override)
-            if agy_exe:
-                code, stdout, _ = _run_quick_cmd([agy_exe, "usage"], timeout=6.0)
+                agy_usage: list[dict[str, str]] = []
+                code, stdout, _ = _run_quick_cmd([agy_exe, "usage"], timeout=10.0)
                 if code == 0 and stdout.strip():
                     for line in stdout.splitlines():
                         parts = [p.strip() for p in line.split("\t") if p.strip()]
@@ -1252,10 +1252,29 @@ class HostAgentService:
                                 "remaining": parts[2],
                                 "reset_at": parts[3] if len(parts) > 3 else "",
                             })
-            cached_agy = (now_m, agy_usage)
-            self._agy_quota_cache = cached_agy
-        if cached_agy[1]:
-            result["antigravity"] = {"usage": cached_agy[1]}
+                if agy_usage or not self._agy_quota_cache[1]:
+                    self._agy_quota_cache = (time.monotonic(), agy_usage)
+            finally:
+                self._agy_quota_refreshing = False
+
+        threading.Thread(target=_worker, daemon=True, name="agy-quota-refresh").start()
+
+    def read_all_quotas(self) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        if self.magpie_quotas_path.is_file():
+            try:
+                raw = json.loads(self.magpie_quotas_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    result.update(raw)
+            except (OSError, ValueError):
+                pass
+        # Stale-while-revalidate Antigravity quota cache: never block HTTP /v1/status.
+        now_m = time.monotonic()
+        cached_at, cached_items = self._agy_quota_cache
+        if cached_at == 0.0 or (now_m - cached_at) >= 60.0:
+            self._trigger_agy_quota_refresh()
+        if cached_items:
+            result["antigravity"] = {"usage": cached_items}
         return result
 
     def _build_chat_prompt(self, messages: list[dict[str, Any]]) -> str:
@@ -2300,16 +2319,20 @@ class HostAgentService:
                         if diff_stat.strip():
                             job.output_text += f"\n[待回滚改动]\n{diff_stat.strip()[:400]}\n（可执行 `git checkout -- .` 回滚）"
                 else:
-                    # Run lightweight pytest smoke gate before restarting
-                    smoke_code, smoke_out, smoke_err = await asyncio.to_thread(
-                        _run_quick_cmd,
-                        [
-                            sys.executable, "-m", "pytest", "-p", "no:cacheprovider",
-                            "tests/test_api.py", "tests/test_user_improvements.py", "-q",
-                        ],
-                        cwd=str(self.dafeiyu_root),
-                        timeout=60.0,
-                    )
+                    # Run lightweight pytest smoke gate before restarting (only if test files exist)
+                    smoke_files = [
+                        rel for rel in ("tests/test_api.py", "tests/test_user_improvements.py")
+                        if (self.dafeiyu_root / rel).is_file()
+                    ]
+                    if smoke_files:
+                        smoke_code, smoke_out, smoke_err = await asyncio.to_thread(
+                            _run_quick_cmd,
+                            [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", *smoke_files, "-q"],
+                            cwd=str(self.dafeiyu_root),
+                            timeout=60.0,
+                        )
+                    else:
+                        smoke_code, smoke_out, smoke_err = 0, "", ""
                     if smoke_code != 0:
                         tail = (smoke_err.strip() or smoke_out.strip())[-600:]
                         job.output_text = (

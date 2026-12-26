@@ -663,6 +663,8 @@ def test_self_upgrade_syntax_guard_and_post_restart_watcher_recovery(tmp_path, m
         # Cancel watcher immediately to simulate Core restarting mid-job
         wb = bridge.get_workbench()
         job_id = next(iter(wb["running_jobs"]))
+        # Let fake_run_codex finish inside host_app's event loop before closing client1's portal.
+        client.portal.call(asyncio.sleep, 0.1)
         client.portal.call(bridge.shutdown)
 
     # Simulate fresh Core startup after restart -> recover_pending_watchers() delivers completion to outbox!

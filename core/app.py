@@ -632,6 +632,18 @@ def create_app(data_dir: str | Path | None = None, start_loop: bool = True) -> F
                 if is_qzone and payload.ok and not payload.receipt_id:
                     raise HTTPException(422, "Qzone delivery requires a verified post ID")
                 failure = "uncertain" if is_qzone and payload.uncertain else "failed"
+                err = payload.error or ""
+                if (not payload.ok and not is_qzone and failure == "failed"
+                        and ("NETWORK_UNAVAILABLE" in err or "Timeout" in err or "timeout" in err.lower())):
+                    retries = dict(db.get_state("outbox_retries") or {})
+                    key = str(item_id)
+                    if int(retries.get(key, 0)) < 1:
+                        retries[key] = int(retries.get(key, 0)) + 1
+                        db.set_state("outbox_retries", dict(list(retries.items())[-100:]))
+                        db.update("outbox", item_id, status="pending", sent_at=None)
+                        db.insert("activity_feed", event_type="outbox_retry", platform=item["platform"],
+                                  title=f"Outbox #{item_id} 网络抖动，已自动重排 1 次", detail=err[:500], level="info")
+                        return {"ok": True, "requeued": True}
                 db.update("outbox", item_id, status="sent" if payload.ok else failure,
                           sent_at=timestamp() if payload.ok else None)
                 if is_qzone and (draft := qzone_outbox_draft(item_id)):
@@ -640,7 +652,6 @@ def create_app(data_dir: str | Path | None = None, start_loop: bool = True) -> F
                     db.update_draft(draft["id"], status="published" if payload.ok else failure,
                                     result=details, published_at=timestamp() if payload.ok else None)
                 if not payload.ok:
-                    err = payload.error or ""
                     db.insert("activity_feed", event_type="outbox_error", platform=item["platform"],
                               title="Outbox delivery failed", detail=err[:1000],
                               level="warning")

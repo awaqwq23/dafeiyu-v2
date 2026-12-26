@@ -1,5 +1,6 @@
 # Runtime data, secrets, DBs, caches, and user archives (NEVER commit)
 data/
+docker/neronet/vendor/
 .env
 .env.*
 !.env.example

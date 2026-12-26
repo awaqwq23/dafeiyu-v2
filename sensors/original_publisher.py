@@ -162,11 +162,14 @@ async def publish_original(platform, content, title, target, *, accounts, guard,
     """Return a receipt, a retryable pre-submit error, or a non-retryable uncertainty."""
     submitted = False
 
-    def failure(message, risk=None):
+    def failure(message, risk=None, **diag):
         result = {'ok': False, 'status': 'uncertain' if submitted else 'failed',
                   'retryable': not submitted, 'error': message}
         if risk:
             result['risk_alert'] = risk
+        for k, v in diag.items():
+            if v is not None and v != '':
+                result[k] = v
         return result
 
     if platform not in DOMAINS:
@@ -183,60 +186,70 @@ async def publish_original(platform, content, title, target, *, accounts, guard,
     if platform == 'tieba' and (not isinstance(target, str) or not target.strip()
                                or len(target) > 100 or any(ord(c) < 32 for c in target)):
         return failure('Tieba requires a valid board name')
+    stage = 'account_check'
     try:
         status = await accounts.check_platform(platform)
         if guard.is_tripped(platform):
-            return failure('Platform requires owner attention', guard.get_state(platform))
+            return failure('Platform requested verification', guard.get_state(platform), stage=stage)
         if not status.get('logged_in'):
-            return failure('Account is not logged in')
+            return failure('Account is not logged in', stage=stage)
         cookie = accounts.get_cookie_header(platform)
         if (not isinstance(cookie, str) or not cookie.isascii() or '=' not in cookie
                 or any(ord(ch) < 32 or ord(ch) == 127 for ch in cookie)):
-            return failure('Missing or invalid session cookie')
+            return failure('Missing or invalid session cookie', stage=stage)
         async with _browser_page(platform, cookie) as page:
+            stage = 'goto_editor'
             url = START_URLS.get(platform) or 'https://tieba.baidu.com/f?kw=' + quote(target.strip(), safe='')
             response = await page.goto(url, wait_until='domcontentloaded', timeout=25000)
             await page.wait_for_timeout(1000)
             risk = await _page_risk(page, platform, guard, response.status if response else 200)
             if risk:
-                return failure('Platform requested verification', risk)
+                return failure('Platform requested verification', risk, stage=stage, http_status=response.status if response else None)
+            stage = 'prepare_editor'
             button = await _prepare(page, platform, title, content, target)
             risk = await _page_risk(page, platform, guard)
             if risk:
-                return failure('Platform requested verification', risk)
+                return failure('Platform requested verification', risk, stage=stage)
             if (not await button.is_visible() or not await button.is_enabled()
                     or 'disabled' in (await button.get_attribute('class') or '').split()):
-                return failure('Publish button is unavailable; review editor requirements')
+                return failure('Publish button is unavailable; review editor requirements', stage=stage)
 
             async def submit():
-                nonlocal submitted
+                nonlocal submitted, stage
                 # Check again after waiting for the global outbound pacing slot.
+                stage = 'pre_submit_risk_check'
                 risk = await _page_risk(page, platform, guard)
                 if risk:
-                    return failure('Platform requested verification', risk)
+                    return failure('Platform requested verification', risk, stage=stage)
+                stage = 'wait_publish_response'
                 async with page.expect_response(lambda r: _publication_response(platform, r), timeout=20000) as pending:
                     submitted = True
                     await button.click()
                 response = await pending.value
+                resp_status = response.status
+                stage = 'parse_publish_response'
                 payload = await response.json()
                 message = ' '.join(str(payload.get(key) or '') for key in
                                    ('message', 'msg', 'error_msg', 'errmsg', 'error')) if isinstance(payload, dict) else ''
-                alert = detect_risk_signals(response.status, message, response.url)
+                alert = detect_risk_signals(resp_status, message, response.url)
                 code = str(payload.get('code', '')) if isinstance(payload, dict) else ''
                 verification = isinstance(payload, dict) and any(payload.get(key)
                     for key in ('captcha', 'need_captcha', 'need_vcode', 'vcode_md5'))
                 if alert or verification or code in {'-352', '-412'} or re.search(r'captcha|verification', message, re.I):
                     guard.trip(platform, alert.reason if alert else 'verification_required',
                                alert.detail if alert else 'Platform requested verification')
-                    return failure('Platform requested verification', guard.get_state(platform))
-                receipt = _receipt(platform, payload) if 200 <= response.status < 300 else ''
+                    return failure('Platform requested verification', guard.get_state(platform),
+                                   stage=stage, http_status=resp_status, api_code=code[:20])
+                receipt = _receipt(platform, payload) if 200 <= resp_status < 300 else ''
                 if receipt:
                     return {'ok': True, 'status': 'published', 'retryable': False,
                             'receipt_id': receipt, 'receipt_url': _receipt_url(platform, receipt)}
-                return failure('Submission has no confirmed post receipt; check the account before retrying')
+                return failure('Submission has no confirmed post receipt; check the account before retrying',
+                               stage=stage, http_status=resp_status, api_code=code[:20])
 
             return await pacer.send(submit)
-    except Exception:
-        # Browser/network errors can contain cookies or editor text; keep them private.
+    except Exception as exc:
+        # Browser/network errors can contain cookies or editor text; record only sanitized metadata.
         return failure('Submission outcome is unknown; check the account before retrying' if submitted
-                       else 'Official editor could not be prepared; retry after checking login and page availability')
+                       else 'Official editor could not be prepared; retry after checking login and page availability',
+                       stage=stage, error_type=type(exc).__name__)

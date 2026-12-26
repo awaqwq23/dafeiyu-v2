@@ -1165,21 +1165,15 @@ if astrbot is not None:
                     display_name = Path(str(fatt.get("filename") or media_id)).name[:120]
                     resp = await self.client.get(f"/api/v1/agent/media/{media_id}")
                     resp.raise_for_status()
-                    temp_dir = Path("/AstrBot/data/temp")
-                    temp_dir.mkdir(parents=True, exist_ok=True)
-                    tmp_file = temp_dir / f"sendfile_{media_id}"
-                    tmp_file.write_bytes(resp.content)
-                    try:
-                        upload_act = "upload_private_file" if item["session_type"] == "private" else "upload_group_file"
-                        await sender_pacer.send(
-                            send_before_expiry, call_action, upload_act,
-                            file=str(tmp_file), name=display_name,
-                            expires_at=item.get("expires_at"), deliverable=guard, **params,
-                        )
-                        sent_bubbles += 1
-                    finally:
-                        with suppress(OSError):
-                            tmp_file.unlink()
+                    encoded_file = base64.b64encode(resp.content).decode("ascii")
+                    upload_act = "upload_private_file" if item["session_type"] == "private" else "upload_group_file"
+                    # Use base64:// so transfer works across separate Docker containers without shared temp mounts.
+                    await sender_pacer.send(
+                        send_before_expiry, call_action, upload_act,
+                        file=f"base64://{encoded_file}", name=display_name,
+                        expires_at=item.get("expires_at"), deliverable=guard, **params,
+                    )
+                    sent_bubbles += 1
                 for bundle in forward_bundles:
                     uin = bot_qq if bot_qq.isdigit() else "849697616"
                     nodes = []
