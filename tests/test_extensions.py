@@ -168,10 +168,11 @@ def test_reply_bubble_gaps():
     from core.config import Config
     from core.persona import sanitize_reply_bubbles
 
-    bubbles, delays = sanitize_reply_bubbles("one\ntwo\nthree", Config().settings.chat, rng=Random(1))
-    assert bubbles == ["one", "two", "three"]
-    assert 450 <= delays[0] <= 2400
-    assert all(10000 <= delay <= 14000 for delay in delays[1:])
+    chat = Config().settings.chat
+    bubbles, delays = sanitize_reply_bubbles("one\ntwo\nthree", chat, rng=Random(1))
+    assert len(bubbles) == min(3, chat.max_bubbles_normal)
+    assert chat.typing_delay_min_ms <= delays[0] <= chat.typing_delay_max_ms
+    assert all(chat.min_bubble_gap_ms <= delay <= chat.max_bubble_gap_ms for delay in delays[1:])
 
 
 def test_incoming_payload_media():

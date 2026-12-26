@@ -2,6 +2,8 @@ import asyncio
 import base64
 import json
 import time
+from datetime import UTC, datetime, timedelta
+from random import Random
 from unittest.mock import AsyncMock
 
 import httpx
@@ -202,3 +204,74 @@ def test_sticker_screening_classification_and_import_gate(tmp_path):
         })
         assert acc.status_code == 200 and acc.json()["ok"] is True
         assert acc.json()["category"] == "happy"
+
+
+def test_repeat_spam_throttling_and_leaked_tags(config, db):
+    from core.persona import sanitize_reply_bubbles
+
+    llm = AsyncMock(spec=OpenDesignClient)
+    llm.complete.return_value = "行吧\n别刷了"
+    brain = Brain(config, db, llm, BudgetGovernor(config, db), rng=Random(1))
+    results = []
+    for idx in range(1, 8):
+        r = asyncio.run(brain.handle_incoming_message(
+            IncomingMessage("qq", "u_spam", "u_spam", "考试复习呜呜呜", message_id=f"sp{idx}")
+        ))
+        results.append(r)
+
+    chat_calls = [c for c in llm.complete.await_args_list if c.kwargs.get("task_type") == "chat"]
+    assert len(chat_calls) == 3  # 1, 2 normal + 3 concise nudge
+    assert len(results[2]["bubbles"]) == 1  # 3rd forced to 1 short bubble
+    assert results[3]["facet"] == "repeat_throttled" and results[3]["should_reply"] is True
+    assert results[4]["facet"] == "repeat_throttled" and results[4]["should_reply"] is False
+    assert results[5]["facet"] == "repeat_throttled" and results[5]["should_reply"] is False
+    assert results[6]["facet"] == "repeat_throttled" and results[6]["should_reply"] is True
+
+    cleaned, _ = sanitize_reply_bubbles(
+        "嗯嗯 （我发送的表情包：猫猫呆滞）\n[表情包]\n[表情包画面细节：一只猫] 好耶",
+        config.settings.chat,
+    )
+    assert cleaned == ["嗯嗯", "好耶"]
+
+
+def test_proactive_friend_respects_night_goodnight_and_dedup(config, db):
+    from core.life_loop import LifeLoop
+
+    config.save_config({"owner": {"qq_id": "owner"}, "life_loop": {"timezone": "Asia/Shanghai"}})
+    llm = AsyncMock(spec=OpenDesignClient)
+    loop = LifeLoop(config, db, BudgetGovernor(config, db), llm=llm)
+    db.insert("relations", entity_id="f1", platform="qq", role="friend", affinity=0.85)
+    db.insert("relations", entity_id="f2", platform="qq", role="friend", affinity=0.80)
+
+    # 00:02 CST must NOT send proactive messages
+    midnight_cst = datetime(2026, 12, 26, 16, 2, tzinfo=UTC)
+    assert asyncio.run(loop.proactive_friend_chat(midnight_cst)) is False
+    assert llm.chat.await_count == 0
+
+    # Daytime 14:00 CST skips f1 who already got greeting_night within 12h
+    daytime_cst = datetime(2026, 12, 27, 6, 0, tzinfo=UTC)
+    db.insert("outbox", platform="qq", target_id="f1", session_type="private",
+              bubbles_json=["晚安喵"], reason="greeting_night", status="sent",
+              created_at=daytime_cst - timedelta(hours=2), sent_at=daytime_cst - timedelta(hours=2))
+    # Reject repetitive "刚刷到XX视频 + 你睡了没" template
+    llm.chat.return_value = "刚刷到一个深夜美食视频，突然好想吃烤冷面\n你睡了没"
+    assert asyncio.run(loop.proactive_friend_chat(daytime_cst)) is False
+
+    # Accept fresh opener for f2 (and prompt includes recent openers)
+    db.insert("outbox", platform="qq", target_id="f3", session_type="private",
+              bubbles_json=["刚刷到个做饺子的视频，好香"], reason="proactive_friend", status="sent",
+              created_at=daytime_cst - timedelta(days=1), sent_at=daytime_cst - timedelta(days=1))
+    llm.chat.return_value = "话说最近天气一下降温了，你那边还好不（）"
+    assert asyncio.run(loop.proactive_friend_chat(daytime_cst)) is True
+    sent = db.query("SELECT target_id, bubbles_json FROM outbox WHERE reason='proactive_friend' AND status='pending'")
+    assert sent[0]["target_id"] == "f2"
+    assert "刚刷到个做饺子的视频" in str(llm.chat.await_args)
+
+
+def test_group_has_reason_skips_addressed_elsewhere_and_at_other(config, db):
+    llm = AsyncMock(spec=OpenDesignClient)
+    brain = Brain(config, db, llm, BudgetGovernor(config, db))
+    m_else = IncomingMessage("qq", "g1", "u1", "大家晚上吃什么？", session_type="group", addressed_elsewhere=True)
+    m_at = IncomingMessage("qq", "g1", "u1", "@某群友 晚上吃什么？", session_type="group")
+    assert brain._group_has_reason(m_else) is False
+    assert brain._group_has_reason(m_at) is False

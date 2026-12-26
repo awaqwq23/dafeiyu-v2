@@ -155,10 +155,10 @@ def test_burst_buffer_and_human_typing_delays():
 
     # Zero-delay commands stay instant; normal bubbles get human-like pauses
     assert interactive_bubble_delay(0, "/model output", 0) == 0.0
-    first_pause = interactive_bubble_delay(0, "你好呀", 1200)
+    first_pause = interactive_bubble_delay(0, "你好呀", 2800)
     second_pause = interactive_bubble_delay(1, "顺便问一下你吃饭没", 11000)
-    assert 0.95 <= first_pause <= 3.2
-    assert 1.5 <= second_pause <= 4.0
+    assert 1.8 <= first_pause <= 8.5
+    assert 1.8 <= second_pause <= 4.8
 
 
 def test_sanitizer_strips_leaked_media_tags_and_distress_catches_nightmares(config, db):

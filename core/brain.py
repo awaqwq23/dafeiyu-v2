@@ -5,6 +5,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from difflib import SequenceMatcher
 from random import Random
 from pathlib import Path, PureWindowsPath
 
@@ -18,6 +19,7 @@ from .model_catalog import fetch_provider_quotas, format_model_menu, select_chat
 from .private_memory import conversation_followups, extract_memory, memory_context, memory_key, memory_updates_pending
 from .outreach import record_outreach_preference
 from .persona import (
+    LEAKED_MEDIA_TAG,
     SPEAKER_PREFIX,
     Persona,
     bubble_key,
@@ -109,7 +111,38 @@ def _offline_reply(text: str, direct: bool) -> str:
         return "晚安，做个好梦"
     if re.fullmatch(r"(?:谢谢|谢啦|多谢|谢谢你)[啊呀啦~～!！。\s]*", text):
         return "不客气啦"
-    return "我在，刚刚这边有点卡"
+    return "刚没刷出来，再说一遍（）"
+
+
+REPEAT_NORMALIZE_RE = re.compile(r"[\s，,。！？!?~～、…·:：;；\"'“”‘’()（）\[\]]+")
+REPEAT_CHAR_RUN_RE = re.compile(r"(.)\1{2,}")
+REPEAT_THROTTLE_REPLIES = (
+    "复读机卡带了是吧",
+    "听见啦，别刷了",
+    "？",
+    "你这句发几遍了",
+    "歇会再嚎（）",
+)
+REPEAT_THROTTLE_COMFORT_REPLIES = (
+    "在呢，先喘口气喝口水",
+    "我一直在看着呢，别硬撑",
+    "歇五分钟再说（）",
+)
+
+
+def _normalize_repeat_text(text: str) -> str:
+    s = REPEAT_NORMALIZE_RE.sub("", (text or "").casefold())
+    return REPEAT_CHAR_RUN_RE.sub(r"\1", s)
+
+
+def _is_similar_repeat(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if min(len(a), len(b)) < 3:
+        return False
+    return SequenceMatcher(None, a, b).ratio() >= 0.85
 
 
 def _topic_terms(text: str) -> list[str]:
@@ -262,6 +295,8 @@ class Brain:
                         self._post_reply, message, [], sticker, False, False,
                     )
                     result["should_reply"] = bool(result["sticker_path"])
+                    if result["should_reply"]:
+                        result["delay_ms"] = [self.rng.randint(2000, 4200)]
                 return result
             if not private and message.mentioned and not (text or message.images or message.videos):
                 sticker = await asyncio.to_thread(self._battle_sticker, "group")
@@ -270,8 +305,10 @@ class Brain:
                         self._post_reply, message, [], sticker, False, False,
                     )
                     result["should_reply"] = bool(result["sticker_path"])
-                    if result["should_reply"] and message.message_id:
-                        result["reply_to_message_id"] = message.message_id
+                    if result["should_reply"]:
+                        result["delay_ms"] = [self.rng.randint(2000, 4200)]
+                        if message.message_id:
+                            result["reply_to_message_id"] = message.message_id
                 return result
             if not message.mentioned and not (message.content.strip() or message.images or message.videos):
                 message.sticker_images = []
@@ -361,6 +398,41 @@ class Brain:
                         facet="reliable_partner",
                         reply_to_message_id=(message.message_id or None) if not private else None)
         command = owner and (private or group_trigger) and COMMAND.search(message.content.strip())
+        repeat_streak = 1
+        if private and text and not command and not (message.images or message.videos):
+            repeat_streak = await asyncio.to_thread(self._repeat_streak, message, message_id)
+        if repeat_streak >= 4:
+            if repeat_streak % 3 == 1:
+                if distress:
+                    pool = REPEAT_THROTTLE_COMFORT_REPLIES
+                    sticker = None
+                else:
+                    pool = REPEAT_THROTTLE_REPLIES
+                    sticker = (
+                        await asyncio.to_thread(self._matching_sticker, text, message.session_type, "troll_banter")
+                        if self.rng.random() < 0.45 else None
+                    )
+                if sticker:
+                    saved = await asyncio.to_thread(self._post_reply, message, [], sticker, False, False)
+                    if saved:
+                        result.update(
+                            should_reply=True,
+                            sticker_path=saved,
+                            delay_ms=[self.rng.randint(2500, 4800)],
+                            facet="repeat_throttled",
+                        )
+                        return result
+                picked = self.rng.choice(pool)
+                await asyncio.to_thread(self._post_reply, message, [picked], None, False, False)
+                result.update(
+                    should_reply=True,
+                    bubbles=[picked],
+                    delay_ms=[self.rng.randint(3500, 6200)],
+                    facet="repeat_throttled",
+                )
+            else:
+                result["facet"] = "repeat_throttled"
+            return result
         close = relation.get("role") == "close_friend"
         facet = "troll_banter" if not private or close else "lazy_daily"
         if private and re.search(r"离谱|抽象|搞笑|什么鬼", message.content):
@@ -374,7 +446,7 @@ class Brain:
         reminder_note = ""
         if private and not distress and (owner or relation.get("role") in {"close_friend", "friend"}):
             reminder_note = await asyncio.to_thread(self._schedule_reminder, message)
-        if private and mode == 'normal' and not reminder_note:
+        if private and mode == 'normal' and not reminder_note and repeat_streak < 3:
             try:
                 recent_rows = await asyncio.to_thread(
                     self._recent_private_turns, message.platform, message.session_id, message_id,
@@ -469,6 +541,8 @@ class Brain:
                 current = f"{ctx_block}\n\n[当前艾特你的消息]\n{current}"[:6000]
         messages = [{"role": "system", "content": system}, *history,
                     {"role": "user", "content": current}]
+        if repeat_streak == 3:
+            system += "\n【复读提醒】对方已经连续第 3 次发几乎一样的话了。只用 1 条极短的口语接住或轻轻吐槽他复读（15字以内），不要长篇大论，不要拆成多条。"
         if distress:
             fallback = "我在，慢慢说就好。我听着呢"
         elif reminder_note:
@@ -485,6 +559,9 @@ class Brain:
                 messages, tier, task_type="chat", owner_private=owner_private, fallback=fallback,
             )
         bubbles, delays = sanitize_reply_bubbles(reply, chat, comfort=distress, rng=self.rng)
+        if repeat_streak == 3 and len(bubbles) > 1:
+            bubbles = bubbles[:1]
+            delays = delays[:1]
         if not bubbles and (wants_sticker or "[我发送的表情包" in (reply or "")):
             # Model leaked a sticker tag or user asked for a sticker: send a real sticker instead.
             real_sticker = sticker or await asyncio.to_thread(self._battle_sticker, message.session_type)
@@ -890,7 +967,11 @@ class Brain:
         return base / (1 + max(0, count - 4) / 8)
 
     def _group_has_reason(self, message: IncomingMessage) -> bool:
+        if message.addressed_elsewhere and not message.mentioned:
+            return False
         text = message.content.strip()
+        if not message.mentioned and re.search(r"@\S+", text):
+            return False
         if message.images or message.sticker_images or message.videos:
             return True
         if OPEN_GROUP_QUESTION.search(text) or GROUP_GREETING.fullmatch(text) or CURRENT_TIME.fullmatch(text):
@@ -910,6 +991,31 @@ class Brain:
              message.sender_id),
         )
         return bool(previous and _topic_tokens(_topic_terms(text)) & _topic_tokens(_topic_terms(previous[0]["content"])))
+
+    def _repeat_streak(self, message: IncomingMessage, message_id: int) -> int:
+        norm_cur = _normalize_repeat_text(message.content)
+        if not norm_cur:
+            return 1
+        rows = self.db.query(
+            """SELECT content FROM messages
+               WHERE platform=? AND session_id=? AND sender_id=? AND direction='in'
+                 AND id <= ?
+                 AND coalesce(json_extract(CASE WHEN json_valid(meta_json) THEN meta_json END,'$.historical'),0)=0
+                 AND coalesce(json_extract(CASE WHEN json_valid(meta_json) THEN meta_json END,'$.source'),'')
+                     NOT IN ('maibot','legacy_life')
+                 AND julianday(created_at) >= julianday(?)
+               ORDER BY id DESC LIMIT 12""",
+            (message.platform, message.session_id, message.sender_id, message_id,
+             timestamp(datetime.now(UTC) - timedelta(minutes=15))),
+        )
+        streak = 0
+        for row in rows:
+            norm_prev = _normalize_repeat_text(row.get("content") or "")
+            if _is_similar_repeat(norm_cur, norm_prev):
+                streak += 1
+            else:
+                break
+        return max(1, streak)
 
     def _quiet(self, message: IncomingMessage, owner_private: bool) -> bool:
         platform = self.config.settings.platforms.get(message.platform)
@@ -1440,6 +1546,9 @@ class Brain:
     def _post_reply(self, message: IncomingMessage, bubbles: list[str], sticker: dict | None,
                     remember: bool, save_episode: bool, *, limit_group: bool = False,
                     suppress_recent: bool = False) -> str | None:
+        if bubbles:
+            bubbles[:] = [LEAKED_MEDIA_TAG.sub("", b).strip() for b in bubbles]
+            bubbles[:] = [b for b in bubbles if b]
         with self.db.transaction():
             if bubbles and suppress_recent and not re.search(r"(?:再[说发讲]|重复|重发).{0,6}(?:遍|次)", message.content):
                 recent = self.db.query(

@@ -42,7 +42,11 @@ WO_REN_LE = re.compile(
     r"(?:(?:[，,、\s]*(?:好吧|行吧|行|那|这波|这话|这个|确实))+[，,、\s]*|[，,、\s]*)我认了(?:[（(][）)])?[。！!~～]*"
 )
 LEAKED_MEDIA_TAG = re.compile(
-    r"[\[【［]\s*(?:我发送的表情包|表情包内容|表情包|图片内容|引用图片内容|媒体描述|sticker)\s*[:：][^\]】］\n]*[\]】］]",
+    r"\[\s*(?:我发送的表情包|表情包画面细节|表情包内容|表情包|图片内容|引用图片内容|媒体描述|sticker)\s*(?:[:：][^\]\n]*)?\]"
+    r"|【\s*(?:我发送的表情包|表情包画面细节|表情包内容|表情包|图片内容|引用图片内容|媒体描述|sticker)\s*(?:[:：][^】\n]*)?】"
+    r"|［\s*(?:我发送的表情包|表情包画面细节|表情包内容|表情包|图片内容|引用图片内容|媒体描述|sticker)\s*(?:[:：][^］\n]*)?］"
+    r"|（\s*(?:我发送的表情包|表情包画面细节|表情包内容|表情包|图片内容|引用图片内容|媒体描述|sticker)\s*(?:[:：][^）\n]*)?）"
+    r"|\(\s*(?:我发送的表情包|表情包画面细节|表情包内容|表情包|图片内容|引用图片内容|媒体描述|sticker)\s*(?:[:：][^)\n]*)?\)",
     re.I,
 )
 
@@ -108,15 +112,16 @@ def sanitize_reply_bubbles(text: str, chat: Chat, *, comfort: bool = False,
         # Keep the conclusion when the model splits one answer into too many lines.
         bubbles = bubbles[:limit - 1] + [" ".join(bubbles[limit - 1:])]
     rng = rng or Random()
-    delays = [
-        min(chat.typing_delay_max_ms, max(
-            chat.typing_delay_min_ms,
-            round((320 + len(bubble) * chat.typing_delay_ms_per_char) *
-                  (1.15 if comfort else 1) * rng.uniform(0.9, 1.1)),
-        ))
-        if index == 0 else rng.randint(chat.min_bubble_gap_ms, chat.max_bubble_gap_ms)
-        for index, bubble in enumerate(bubbles)
-    ]
+    delays = []
+    for index, bubble in enumerate(bubbles):
+        if index == 0:
+            raw_ms = (650 + len(bubble) * chat.typing_delay_ms_per_char) * (1.15 if comfort else 1) * rng.uniform(0.85, 1.2)
+            # Occasional realistic pause before sending a casual reply ("reading/glancing at phone").
+            if not comfort and chat.typing_delay_max_ms >= 3500 and rng.random() < 0.25:
+                raw_ms += rng.uniform(1200, 2600)
+            delays.append(min(chat.typing_delay_max_ms, max(chat.typing_delay_min_ms, round(raw_ms))))
+        else:
+            delays.append(rng.randint(chat.min_bubble_gap_ms, chat.max_bubble_gap_ms))
     return bubbles, delays
 
 
@@ -150,7 +155,7 @@ class Persona:
             "1. 严禁把对方刚说的话换个词复述一遍！不要动不动就用「对，xxx」「懂了，xxx」「确实，xxx」「难怪xxx」「那确实」开头做同义改写。",
             "2. 聊天要有来有往、有你自己的观点和延伸：顺着话题给出你自己的真实反应、吐槽、偏好、日常联想，或者自然把话题往前推半步（比如聊到吃的可以顺嘴聊你踩过的雷/爱吃的、聊工具或模型可以直接给干脆利落的个人建议、聊日常可以带出新角度），不要只附和顺从。",
             "3. 严禁 AI 金句味、排比句和过气高频烂梗（禁用「A负责xx，B负责xx」「不是xx，是xx」「xx才是xx本x」「情绪价值」「好球区」「工具人」「薄纱」「属于是」「兄dei」等套话）。少用或不用 😂/😏/😭 这类句尾 emoji，靠自然口语本身说话。",
-            "4. 句子长短有变化，节奏像真人单手打字：普通接话优先 1 条，该短就短（几字到二十几字），有内容要讲时再自然展开 2 条，绝不要每轮都机械套用「先赞同复述 + 再总结金句 + 再追问」三段式。",
+            "4. 像主人本人用手机单手打字：默认优先 1 条短句（4~20 字，中位数 9 字左右），一般省掉句末句号；能一句话说完绝不拆 2~3 条等长句子，真有补充再拆 2 条。可自然衔接「那/那就/所以/话说/然后/不过」，适度用小写 ok、哎哎、？、句尾空括号（）和「喵」（私聊可轻点一下、早晚安如「晚安喵」很自然，群聊更克制，绝不句句硬塞）。",
             "5. 看清人称和语境：分清「你」和「我」谁在说谁，别把对方的话接反；先读完上下文再答，对方只问在不在、在忙或告别时简短应声收住，对方没听懂时直接大白话解释清楚。",
             "聊天记录里的 [我发送的表情包：...]、[图片内容：...]、[表情包内容：...] 只是系统提供给你的画面参考，让你知道彼此发过什么图，顺着聊就行，绝不要说自己没发过，也绝对不要把这些中括号文字写进回复。",
             "严禁出现“xxx，我认了”“行吧，我认了”“只有标题和正文，没看到具体……能补充一下吗”这类AI套话、审稿腔或客服腔。",

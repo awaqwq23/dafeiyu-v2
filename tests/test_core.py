@@ -780,7 +780,12 @@ def test_proactive_friend_daily_limit_spacing_and_cooldown(config, db):
 
     config.save_config({"owner": {"qq_id": "owner"}, "life_loop": {"timezone": "UTC"}})
     llm = AsyncMock(spec=OpenDesignClient)
-    llm.chat.return_value = "(\u6b6a\u5934)\u6700\u8fd1\u5fd9\u5565\u5462"
+    llm.chat.side_effect = [
+        "(\u6b6a\u5934)最近忙啥呢",
+        "刚才看个帖子笑死了",
+        "你那边降温没",
+        "周末打算打游戏不",
+    ]
     loop = LifeLoop(config, db, BudgetGovernor(config, db), llm=llm)
     for target, affinity in (("owner", 1), ("a", .9), ("b", .8), ("c", .7)):
         db.insert("relations", entity_id=target, platform="qq", role="friend", affinity=affinity)
@@ -804,7 +809,8 @@ def test_proactive_friend_daily_limit_spacing_and_cooldown(config, db):
 def test_proactive_chat_can_reach_recent_private_contacts_only(config, db):
     from core.life_loop import LifeLoop
 
-    now = datetime.now(UTC)
+    # Fixed daytime Beijing timestamp (14:00 CST = 06:00 UTC) so the test is deterministic.
+    now = datetime(2026, 12, 26, 6, 0, tzinfo=UTC)
     llm = AsyncMock(spec=OpenDesignClient)
     llm.chat.return_value = "最近有啥好玩的游戏吗"
     loop = LifeLoop(config, db, BudgetGovernor(config, db), llm=llm)

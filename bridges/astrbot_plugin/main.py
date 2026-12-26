@@ -361,10 +361,10 @@ def interactive_bubble_delay(index, text, delay_ms):
     if not delay_ms or delay_ms <= 0:
         return 0.0
     if index == 0:
-        return min(3.2, max(0.95, delay_ms / 1000.0))
+        return min(8.5, max(1.8, delay_ms / 1000.0))
     # Subsequent bubbles scale gently with text length so multi-bubble replies never fire like a machine gun.
-    length_sec = 1.35 + len(str(text or "")) * 0.045
-    return min(4.0, max(1.5, length_sec))
+    length_sec = 1.65 + len(str(text or "")) * 0.06
+    return min(4.8, max(1.8, length_sec))
 
 
 def _local_media_source(source):
@@ -912,7 +912,7 @@ if astrbot is not None:
                                 path = (self.sticker_dir / Path(sticker).name).resolve()
                                 if path.is_relative_to(self.sticker_dir) and path.is_file():
                                     if sender_guard is self.interactive_guard:
-                                        await asyncio.sleep(random.uniform(1.2, 2.3) if not bubbles else random.uniform(0.9, 1.7))
+                                        await asyncio.sleep(random.uniform(2.0, 4.5) if not bubbles else random.uniform(1.2, 2.5))
                                     encoded = base64.b64encode(path.read_bytes()).decode("ascii")
                                     await sender_guard.send(event.send, MessageChain([Image.fromBase64(encoded)]))
                     except Exception as exc:

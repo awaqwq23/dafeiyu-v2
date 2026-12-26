@@ -2,9 +2,11 @@
 
 import asyncio
 import json
+import re
 from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, time, timedelta
+from difflib import SequenceMatcher
 from random import Random
 from uuid import uuid4
 
@@ -326,6 +328,10 @@ class LifeLoop:
             return False
         now = (now or self.clock()).astimezone(resolve_timezone(settings.life_loop.timezone))
         now_utc = now.astimezone(UTC)
+        # Never disturb friends late at night or before morning wake-up (e.g. midnight "你睡了没").
+        local_minutes = now.hour * 60 + now.minute
+        if local_minutes < 8 * 60 + 30 or local_minutes >= 22 * 60:
+            return False
         day = now.date().isoformat()
         log = dict(self.db.get_state("proactive_friend_log", {}) or {})
         counts = dict(log.get("counts", {}) or {})
@@ -362,10 +368,32 @@ class LifeLoop:
              owner_qq, owner_qq, settings.life_loop.greetings.min_friend_affinity),
         )
         chosen = None
+        night_greeted = {
+            str(r["target_id"])
+            for r in self.db.query(
+                """SELECT DISTINCT target_id FROM outbox
+                   WHERE platform='qq' AND session_type='private'
+                     AND reason IN ('greeting_night','greeting_test_night','greeting_reminder_night')
+                     AND status IN ('pending','sent')
+                     AND julianday(coalesce(sent_at, created_at)) >= julianday(?)""",
+                (timestamp(now_utc - timedelta(hours=12)),),
+            )
+        }
+        goodnight_chatted = {
+            str(r["session_id"])
+            for r in self.db.query(
+                """SELECT DISTINCT session_id FROM messages
+                   WHERE platform='qq' AND content LIKE '%晚安%'
+                     AND julianday(created_at) >= julianday(?)""",
+                (timestamp(now_utc - timedelta(hours=12)),),
+            )
+        }
         for row in rows:
             if not self._is_dm_allowed(row, friend_ids, owner_qq):
                 continue
             target_id = str(row["entity_id"])
+            if target_id in night_greeted or target_id in goodnight_chatted:
+                continue
             if not can_reach_out(self.db, target_id, now) or memory_updates_pending(self.db, "qq", target_id):
                 continue
             prev = by_target.get(target_id)
@@ -399,17 +427,37 @@ class LifeLoop:
                 if any(len(v) >= 2 and v.casefold() in (post["title"] or "").casefold() for v in preferences.values()):
                     topic_hint = f"你自己看到的公开标题：{post['title'][:180]}"
                     break
+        recent_openers = []
+        for r in self.db.query(
+            """SELECT bubbles_json FROM outbox
+               WHERE platform='qq' AND session_type='private' AND reason='proactive_friend'
+                 AND status IN ('pending','sent') AND json_valid(bubbles_json)
+               ORDER BY id DESC LIMIT 8""",
+        ):
+            try:
+                items = json.loads(r["bubbles_json"] or "[]")
+            except ValueError:
+                continue
+            if isinstance(items, list):
+                joined = " / ".join(str(x).strip() for x in items if str(x).strip())
+                if joined:
+                    recent_openers.append(joined)
         fallback = "SKIP"
         raw = await self.llm.chat([
             {"role": "system", "content": (
-                "你是女大学生网民，给QQ高好感熟人发1到2条简短自然的私聊消息。"
+                "你是大肥鱼，大二/大三女大学生网民，给QQ高好感熟人发1条（最多2条）简短自然的私聊消息。"
                 "这是你主动开启的新对话。若分享帖子，先说清是什么，不能假定对方也看过或提过，不编造标题以外的细节。"
-                "像手机聊天一样口语化，不要括号动作（如(歪头)），不要AI套话。每行一条气泡。"
+                "像手机单手打字一样短句口语化，一般省掉句末句号，不要括号动作（如(歪头)），不要AI套话。每行一条气泡。"
+                "优先1条短句；可以自然带一点自己的吐槽或句尾（），偶尔带「喵」也可以，别句句堆叠。"
+                "严禁套用近期已发过的开场模板（尤其别反复写「刚刷到XX视频/突然想吃XX/你睡了没」）。"
                 "记得对方的喜好时可以自然接一句。用普通朋友的口吻，不催回复、不翻私事；没话说就输出SKIP。"
             )},
-            {"role": "user", "content": json.dumps({"昵称": name, "参考话题": topic_hint,
-                "对方提过的兴趣": preferences},
-                ensure_ascii=False)},
+            {"role": "user", "content": json.dumps({
+                "昵称": name,
+                "参考话题": topic_hint,
+                "对方提过的兴趣": preferences,
+                "近期已发过的开场白_严禁雷同": recent_openers[:6],
+            }, ensure_ascii=False)},
         ], route="chat", task_type="proactive_friend", fallback=fallback) if self.llm else fallback
         if not isinstance(raw, str) or raw.strip().upper() in {"", "SKIP", "[SKIP]"}:
             return False
@@ -417,6 +465,12 @@ class LifeLoop:
         bubbles = bubbles[:2]
         if not bubbles:
             return False
+        candidate_text = " / ".join(bubbles)
+        if re.search(r"刚刷到.{0,12}视频", candidate_text) and re.search(r"睡了[没吗]", candidate_text):
+            return False
+        for old in recent_openers:
+            if SequenceMatcher(None, candidate_text, old).ratio() >= 0.58:
+                return False
         with self.db.transaction():
             target_id = str(chosen["entity_id"])
             if not can_reach_out(self.db, target_id, now) or memory_updates_pending(self.db, "qq", target_id):
