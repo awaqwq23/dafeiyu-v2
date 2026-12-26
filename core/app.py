@@ -305,6 +305,7 @@ def create_app(data_dir: str | Path | None = None, start_loop: bool = True) -> F
                 application.state.life_loop = life
                 application.state.agent_bridge = agent_bridge
                 if start_loop:
+                    from .logging_setup import setup_logging
                     setup_logging()
                     agent_bridge.recover_pending_watchers()
                 tasks = [asyncio.create_task(work()) for work in (life.run, monitor_accounts)] if start_loop else []
