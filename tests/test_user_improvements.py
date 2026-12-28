@@ -10,12 +10,49 @@ import httpx
 from fastapi.testclient import TestClient
 
 from bridges.astrbot_plugin.main import is_mute_send_error
+from core.agent_bridge import AgentBridge
 from core.app import create_app
 from core.brain import Brain, IncomingMessage
 from core.llm import BudgetGovernor, OpenDesignClient, _HOST_COOLDOWNS, _HTTP_402_COOLDOWNS
-from core.model_catalog import build_chat_model_catalog, format_model_menu
+from core.model_catalog import build_chat_model_catalog, format_model_menu, is_quota_query
 from core.sticker_guard import classify_sticker_text, infer_reply_categories, screen_text_for_sticker
 from test_core import config, db
+
+
+def test_owner_quota_uses_interface_before_chat_or_agent_models(config, db, monkeypatch):
+    config.save_config({"owner": {"qq_id": "owner"}, "agent_bridge": {"enabled": True}})
+    monkeypatch.setattr("core.model_catalog._fetch_deepseek_balance", AsyncMock(return_value="余额 ¥1.23"))
+    bridge = AgentBridge(config, db)
+    bridge._request = AsyncMock(return_value={"ok": True, "quotas": {
+        "codex/private@example.org": {"quota": {"windows": [
+            {"name": "5 hours", "used": 100}, {"name": "7 days", "used": 13},
+        ]}},
+        "antigravity": {"usage": [
+            {"group": "Gemini Models", "window": "Weekly Limit Remaining", "remaining": "92%"},
+            {"group": "Claude and GPT models", "window": "Five Hour Limit Remaining", "remaining": "50%"},
+        ]},
+    }})
+    llm = AsyncMock(spec=OpenDesignClient)
+    brain = Brain(config, db, llm, BudgetGovernor(config, db), agent_bridge=bridge)
+    monkeypatch.setattr(brain, "_recent_user_in_distress", lambda *_: True)
+    ask = IncomingMessage("qq", "owner", "owner", "我现在电脑ai额度剩余多少")
+    reply = asyncio.run(brain.handle_incoming_message(ask))["bubbles"][0]
+    assert "5h剩0%" in reply and "7d剩87%" in reply and "private@" not in reply
+    assert "Gemini" in reply and "92%" in reply and "Claude" in reply and "50%" in reply
+    assert "¥1.23" in reply
+    assert is_quota_query("反重力还剩多少？") and not is_quota_query("用 Codex 查硬盘还剩多少")
+    assert bridge._request.await_args.args == ("GET", "/v1/quotas")
+    assert bridge._request.await_args.kwargs["params"]["fresh"]
+    llm.complete.assert_not_awaited()
+    assert asyncio.run(bridge.maybe_handle_owner_message(IncomingMessage("qq", "u", "u", "/quota"))) is None
+    assert asyncio.run(bridge.maybe_handle_owner_message(IncomingMessage("qq", "owner", "owner", "信用卡额度还剩多少"))) is None
+    assert bridge._request.await_count == 1
+    bridge._request.side_effect = httpx.ConnectError("offline")
+    group = IncomingMessage("qq", "group1", "owner", "/额度", session_type="group", mentioned=True)
+    ack = asyncio.run(bridge.maybe_handle_owner_message(group))["bubbles"][0]
+    assert "私聊" in ack and "¥" not in ack
+    dm = db.query("SELECT target_id, bubbles_json FROM outbox WHERE reason='agent_result'")[0]
+    assert dm["target_id"] == "owner" and "未连上" in dm["bubbles_json"] and "1.23" in dm["bubbles_json"]
 
 
 def test_google_cli_and_gpt63_priority_order(config, db):
@@ -278,8 +315,6 @@ def test_group_has_reason_skips_addressed_elsewhere_and_at_other(config, db):
 
 
 def test_agent_commands_confirmation_expiry_and_typo(config, db):
-    from core.agent_bridge import AgentBridge
-
     config.save_config({"owner": {"qq_id": "owner"}, "agent_bridge": {"enabled": True, "base_url": "http://host.test"}})
     seen = []
 

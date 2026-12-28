@@ -31,6 +31,7 @@ import httpx
 from .config import Config, read_account_file
 from .db import Database, timestamp
 from .logging_setup import EventLogger
+from .model_catalog import is_quota_query, owner_quota_summary
 
 WORKBENCH_KEY = "agent_workbench"
 PENDING_CONFIRM_KEY = "agent_pending_confirmations"
@@ -49,7 +50,7 @@ CONFIRM_REQUIRED_SHELL_RE = re.compile(
 )
 
 KNOWN_SLASH_COMMANDS = (
-    "help", "today", "alerts", "jobs", "status", "model", "sessions", "inspect",
+    "help", "today", "alerts", "jobs", "status", "quota", "model", "sessions", "inspect",
     "use", "unbind", "stop", "cancel", "sh", "cmd", "shot", "screenshot", "clip",
     "open", "lock", "sleep", "mute", "vol", "sendfile", "ok", "confirm", "no",
     "ps", "ls", "cat", "find", "grep", "git", "locate", "cd", "brain", "codex",
@@ -61,7 +62,7 @@ EXPLICIT_PREFIX_RE = re.compile(
     r"sh|cmd|终端|shot|screenshot|截屏|clip|剪贴板|open|打开|"
     r"lock|锁屏|sleep|睡眠|mute|静音|vol|音量|sendfile|发文件|"
     r"ok|confirm|确认|no|拒绝|"
-    r"agent|codex|agy|antigravity|反重力|status|状态|quota|额度|ps|进程|"
+    r"agent|codex|agy|antigravity|反重力|status|状态|ps|进程|"
     r"sessions?|会话|inspect|进度|use|切|切换|new|新建|unbind|解绑|exit|"
     r"brain|大脑|cd|workdir|工作区|ls|cat|read|find|grep|git|locate|找文件|"
     r"upgrade|升级|修自己|restart|重启|"
@@ -871,7 +872,7 @@ class AgentBridge:
             return {"is_agent_request": True, "action": "desktop_power", "power_action": pa}
         if cmd in {"sendfile", "发文件"}:
             return {"is_agent_request": True, "action": "sendfile", "path": rest}
-        if cmd in {"agent", "status", "状态", "quota", "额度"}:
+        if cmd in {"agent", "status", "状态"}:
             return {"is_agent_request": True, "action": "status"}
         if cmd in {"ps", "进程"}:
             return {"is_agent_request": True, "action": "processes", "filter": rest}
@@ -1882,8 +1883,6 @@ class AgentBridge:
     # ------------------------------------------------------------------
     async def maybe_handle_owner_message(self, message: Any) -> dict[str, Any] | None:
         """Intercept and handle owner agent instructions. Returns None for normal chat."""
-        if not self.enabled:
-            return None
         owner_id = (self.config.settings.owner.qq_id or "").strip()
         is_owner = message.platform == "qq" and bool(owner_id) and str(message.sender_id) == owner_id
         if not is_owner:
@@ -1894,6 +1893,14 @@ class AgentBridge:
 
         text = (message.content or "").strip()
         if not text:
+            return None
+
+        if is_quota_query(text):
+            summary = await owner_quota_summary(self.config, self)
+            return await self._deliver_sync(
+                message, summary, private=private, privacy_dm=not private, owner_id=owner_id,
+            )
+        if not self.enabled:
             return None
 
         wb = await asyncio.to_thread(self.get_workbench)
@@ -2372,6 +2379,7 @@ class AgentBridge:
             "• /alerts 或 /告警 — 异常汇总（失败出箱、uncertain 草稿、禁言群）\n"
             "• /jobs 或 /任务 — 最近后台任务与 owner_tasks\n"
             "• /status — 本机 Agent 与额度状态\n"
+            "• /quota 或 /额度 — 查 AI 剩余额度和重置时间\n"
             "• /model — 查看/切换聊天模型\n"
             "电脑直控：\n"
             "• /sh <命令> — 执行单条 PowerShell（高危需 /ok 确认）\n"
@@ -2513,7 +2521,7 @@ class AgentBridge:
                 attachments_json=[],
                 reason="agent_result",
             )
-            ack = ["查好了，涉及本机文件和会话细节，已经转私聊发你啦。"]
+            ack = ["结果已转私聊发你啦。"]
             await asyncio.to_thread(
                 self.db.insert,
                 "messages",

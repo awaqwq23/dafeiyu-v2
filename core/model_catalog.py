@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -343,7 +345,38 @@ def select_chat_model(config: Config, db: Database, selector: str) -> tuple[bool
     return True, chosen, f"聊天模型已切换到：{chosen.label} [{chosen.provider_label}]"
 
 
-def _format_codex_quota(raw_quotas: dict[str, Any]) -> str:
+_AI_NAME = r"(?<![a-z])ai(?![a-z])|模型|codex|gpt|反重力|antigravity|agy|gemini|claude|deepseek|深度求索"
+
+
+def is_quota_query(text: str) -> bool:
+    if re.fullmatch(r"[/／!！](?:quota|额度|用量)(?:\s+.*)?", text.strip(), re.I):
+        return True
+    s = re.sub(r"\s+", "", text).lower().strip("。！？!?，,~～")
+    if not s or s[0] in "/／!！" or len(s) > 80:
+        return False
+    if re.fullmatch(r"(?:帮我|给我)?(?:查一下|查查|看看|查下)?(?:剩余)?额度(?:还剩多少|剩余多少|还有多少)?", s):
+        return True
+    if re.search(r"怎么查|如何查|哪里查|在哪|开发|写个|做个|实现|修复|修改|别查|不用查", s):
+        return False
+    if re.search(rf"(?:{_AI_NAME})(?:现在|今天|本周|这周)?(?:还剩多少|还能用多少|还有多少次|还剩几次)", s):
+        return True
+    return bool(
+        re.search(rf"电脑|本机|{_AI_NAME}", s)
+        and re.search(r"额度|用量|配额|余量|余额|quota", s)
+        and re.search(r"多少|几成|百分之几|查|看看|看下|看一下|报一下|还有没|用完了?[吗没]|什么时候|多久|怎么样|"
+                      r"(?:额度|用量|余额|配额|余量|quota)呢?$", s)
+    )
+
+
+def _quota_time(value: Any) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(str(value))
+        return dt.astimezone(resolve_timezone("Asia/Shanghai")) if dt.tzinfo else None
+    except ValueError:
+        return None
+
+
+def _format_codex_quota(raw_quotas: dict[str, Any], *, detailed: bool = False) -> str:
     if not isinstance(raw_quotas, dict):
         return ""
     for key, entry in raw_quotas.items():
@@ -354,16 +387,22 @@ def _format_codex_quota(raw_quotas: dict[str, Any]) -> str:
             continue
         windows = quota.get("windows") or []
         parts: list[str] = []
-        for win in windows:
+        for win in windows if isinstance(windows, list) else []:
             if not isinstance(win, dict):
                 continue
             name = str(win.get("name") or "")
             used = win.get("used")
-            if isinstance(used, (int, float)):
-                rem = max(0, min(100, round(100 - float(used))))
+            if type(used) in (int, float) and 0 <= used <= 100:
+                reset = _quota_time(win.get("resetsAt"))
+                if reset and reset <= datetime.now(UTC):
+                    continue
                 short = "5h" if "5" in name else ("7d" if "7" in name else name)
-                parts.append(f"{short}剩{rem}%")
+                suffix = f"（{reset:%m-%d %H:%M} 重置）" if detailed and reset else ""
+                parts.append(f"{short}剩{100 - used:.4g}%{suffix}")
         if parts:
+            read_at = _quota_time(quota.get("readAt") or entry.get("at"))
+            if detailed and read_at:
+                return f"{read_at:%m-%d %H:%M} 快照，" + " / ".join(parts)
             return " / ".join(parts)
     return ""
 
@@ -391,6 +430,67 @@ async def _fetch_deepseek_balance(api_key: str, *, bypass_proxy: bool = True) ->
     return ""
 
 
+async def _quota_sources(
+    config: Config, agent_bridge: Any, *, fresh: bool = False,
+) -> tuple[str, dict[str, Any] | None, bool]:
+    ds_key = _resolve_secret(config, "DEEPSEEK_API_KEY", dict_key="deepseek")
+
+    async def get_host_quotas() -> dict[str, Any] | None:
+        if not getattr(agent_bridge, "enabled", False):
+            return None
+        try:
+            data = await agent_bridge._request(
+                "GET", "/v1/quotas", params={"fresh": True} if fresh else {}, timeout=13.0 if fresh else 3.5,
+            )
+            if isinstance(data, dict) and data.get("ok", True) and isinstance(data.get("quotas"), dict):
+                return data["quotas"]
+        except (httpx.HTTPError, ValueError, TimeoutError):
+            pass
+        return None
+
+    balance, host = await asyncio.gather(
+        _fetch_deepseek_balance(ds_key, bypass_proxy=config.settings.opendesign.bypass_proxy),
+        get_host_quotas(),
+    )
+    return balance, host, bool(ds_key)
+
+
+async def owner_quota_summary(config: Config, agent_bridge: Any) -> str:
+    """Only display usage values, never account identifiers or menu health badges."""
+    balance, host, has_deepseek = await _quota_sources(config, agent_bridge, fresh=True)
+    lines = []
+    if host is None:
+        lines.append("未连上本机额度接口，暂时查不到 Codex 和反重力。")
+    else:
+        codex = _format_codex_quota(host, detailed=True)
+        lines.append("Codex：" + (codex or "暂无有效额度快照"))
+        agy = host.get("antigravity")
+        rows = agy.get("usage") if isinstance(agy, dict) else None
+        groups: dict[str, list[str]] = {}
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            group = str(row.get("group") or "").removesuffix(" Models").removesuffix(" models")
+            window = str(row.get("window") or "").removesuffix(" Limit Remaining")
+            window = {"Weekly": "7d", "Five Hour": "5h"}.get(window, window)
+            remaining = str(row.get("remaining") or "")
+            if not group or not window or not re.fullmatch(r"(?:\d{1,2}(?:\.\d+)?|100(?:\.0+)?)%|disabled", remaining):
+                continue
+            reset = _quota_time(row.get("reset_at"))
+            if reset and reset <= datetime.now(UTC):
+                continue
+            value = "未启用" if remaining == "disabled" else f"剩{remaining}"
+            suffix = f"（{reset:%m-%d %H:%M} 重置）" if reset else ""
+            groups.setdefault(group, []).append(f"{window}{value}{suffix}")
+        for group, parts in groups.items():
+            lines.append(f"反重力 {group}：" + " / ".join(parts))
+        if not groups:
+            lines.append("反重力：暂未获取到有效用量")
+    if balance or has_deepseek:
+        lines.append("DeepSeek：" + (balance or "余额查询失败"))
+    return "\n".join(lines)
+
+
 async def fetch_provider_quotas(
     config: Config,
     db: Database,
@@ -406,22 +506,8 @@ async def fetch_provider_quotas(
         return dict(cached[1])
 
     quotas: dict[str, str] = {}
-    ds_key = _resolve_secret(config, "DEEPSEEK_API_KEY", dict_key="deepseek")
-    bypass_proxy = bool(config.settings.opendesign.bypass_proxy)
-
-    async def get_host_quotas() -> dict[str, Any]:
-        if agent_bridge is None or not getattr(agent_bridge, "enabled", False):
-            return {}
-        try:
-            data = await agent_bridge._request("GET", "/v1/quotas", timeout=3.5)
-            return data.get("quotas") if isinstance(data, dict) and isinstance(data.get("quotas"), dict) else {}
-        except Exception:
-            return {}
-
-    ds_bal, host_quotas = await asyncio.gather(
-        _fetch_deepseek_balance(ds_key, bypass_proxy=bypass_proxy),
-        get_host_quotas(),
-    )
+    ds_bal, host_quotas, _ = await _quota_sources(config, agent_bridge)
+    host_quotas = host_quotas or {}
 
     if ds_bal:
         quotas["deepseek"] = ds_bal
