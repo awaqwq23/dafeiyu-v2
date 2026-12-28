@@ -15,7 +15,7 @@ from .config import Config, Tier, resolve_timezone
 from .db import Database, parse_tags, timestamp
 from .llm import BudgetGovernor, OpenDesignClient
 from .logging_setup import EventLogger
-from .model_catalog import fetch_provider_quotas, format_model_menu, select_chat_model
+from .model_catalog import fetch_provider_quotas, format_model_menu, is_quota_query, select_chat_model
 from .private_memory import conversation_followups, extract_memory, memory_context, memory_key, memory_updates_pending
 from .outreach import record_outreach_preference
 from .persona import (
@@ -378,7 +378,8 @@ class Brain:
             return dict(result, should_reply=True, bubbles=bubbles, delay_ms=[0],
                         facet="reliable_partner",
                         reply_to_message_id=(message.message_id or None) if not private else None)
-        if self.agent_bridge is not None and owner and (private or message.mentioned) and not distress:
+        if (self.agent_bridge is not None and owner and (private or message.mentioned)
+                and (not distress or is_quota_query(text))):
             agent_reply = await self.agent_bridge.maybe_handle_owner_message(message)
             if agent_reply is not None:
                 agent_reply.setdefault("mode", mode)

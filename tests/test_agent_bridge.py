@@ -153,6 +153,23 @@ def test_host_agent_auth_sessions_and_workspace_inspect(tmp_path):
     assert len(search["hits"]) == 1 and search["hits"][0]["line"] == 3
 
 
+def test_quota_request_waits_for_refresh_and_omits_failed_stale_result(tmp_path, monkeypatch):
+    monkeypatch.setattr(HostAgentService, "_trigger_status_refresh", lambda self: None)
+    monkeypatch.setattr("tools.host_agent.find_agy_exe", lambda _: None)
+    svc = HostAgentService(data_dir=tmp_path, magpie_quotas_path=tmp_path / "empty.json")
+    monkeypatch.setattr("tools.host_agent.find_agy_exe", lambda _: "fake-agy")
+    results = iter([(0, "Gemini Models\tWeekly Limit Remaining\t92%\n", ""), (1, "", "failed")])
+    monkeypatch.setattr("tools.host_agent._run_quick_cmd", lambda *a, **kw: next(results))
+    app = create_host_agent_app(data_dir=tmp_path, token="testing", service=svc)
+    with TestClient(app) as client:
+        svc._agy_quota_cache = (time.monotonic() - 120, [{"remaining": "10%"}])
+        headers = {"X-Host-Agent-Token": "testing"}
+        result = client.get("/v1/quotas?fresh=true", headers=headers).json()["quotas"]
+        assert result["antigravity"]["usage"][0]["remaining"] == "92%"
+        svc._agy_quota_cache = (time.monotonic() - 120, result["antigravity"]["usage"])
+        assert "antigravity" not in client.get("/v1/quotas?fresh=true", headers=headers).json()["quotas"]
+
+
 def test_parse_agy_cli_outputs():
     usage_raw = (
         "Gemini Models\tWeekly Limit Remaining\t95%\t2026-12-27T12:50:24Z\n"

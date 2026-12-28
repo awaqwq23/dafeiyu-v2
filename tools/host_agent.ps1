@@ -18,13 +18,13 @@ function Get-HostAgentWorker {
         $workerId = 0
         if ([int]::TryParse((Get-Content -LiteralPath $pidFile -Raw -ErrorAction SilentlyContinue).Trim(), [ref]$workerId)) {
             $candidate = Get-CimInstance Win32_Process -Filter "ProcessId=$workerId" -ErrorAction SilentlyContinue
-            if ($candidate -and $candidate.CommandLine -and $candidate.CommandLine.Contains($script)) {
+            if ($candidate -and $candidate.CommandLine -and $candidate.CommandLine.IndexOf($script, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
                 return $candidate
             }
         }
     }
     return Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and $_.CommandLine.Contains($script) } |
+        Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($script, [StringComparison]::OrdinalIgnoreCase) -ge 0 } |
         Select-Object -First 1
 }
 
@@ -76,7 +76,7 @@ function Start-HostAgent {
         -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
     $deadline = (Get-Date).AddSeconds(20)
     do {
-        if (Test-HostAgentHealth) {
+        if ((Test-HostAgentHealth) -and (Get-NetTCPConnection -LocalPort $Port -State Listen -OwningProcess $launched.Id -ErrorAction SilentlyContinue)) {
             Write-Host "Host Agent ready (PID $($launched.Id), http://127.0.0.1:$Port)."
             return
         }

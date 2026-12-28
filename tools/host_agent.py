@@ -476,7 +476,7 @@ def _parse_agy_usage_output(raw: str) -> list[dict[str, str]]:
                 "group": parts[0],
                 "window": parts[1],
                 "remaining": parts[2],
-                "resets_at": parts[3] if len(parts) > 3 else "",
+                "reset_at": parts[3] if len(parts) > 3 else "",
             })
     return items
 
@@ -666,7 +666,8 @@ class HostAgentService:
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._procs: dict[str, asyncio.subprocess.Process] = {}
         self._agy_quota_cache: tuple[float, list[dict[str, str]]] = (0.0, [])
-        self._agy_quota_refreshing = False
+        self._agy_quota_lock = threading.Lock()
+        self._agy_quota_thread: threading.Thread | None = None
         self._status_cache: tuple[float, dict[str, Any]] | None = None
         self._status_refreshing = False
         self._load_persisted_jobs()
@@ -1233,36 +1234,24 @@ class HostAgentService:
         raw = self.read_all_quotas()
         return {k: v for k, v in raw.items() if str(k).lower().startswith("codex")}
 
-    def _trigger_agy_quota_refresh(self) -> None:
-        if self._agy_quota_refreshing:
-            return
-        agy_exe = find_agy_exe(self.agy_exe_override)
-        if not agy_exe:
-            return
-        self._agy_quota_refreshing = True
-
+    def _trigger_agy_quota_refresh(self) -> threading.Thread | None:
         def _worker() -> None:
-            try:
-                agy_usage: list[dict[str, str]] = []
-                code, stdout, _ = _run_quick_cmd([agy_exe, "usage"], timeout=10.0)
-                if code == 0 and stdout.strip():
-                    for line in stdout.splitlines():
-                        parts = [p.strip() for p in line.split("\t") if p.strip()]
-                        if len(parts) >= 3:
-                            agy_usage.append({
-                                "group": parts[0],
-                                "window": parts[1],
-                                "remaining": parts[2],
-                                "reset_at": parts[3] if len(parts) > 3 else "",
-                            })
-                if agy_usage or not self._agy_quota_cache[1]:
-                    self._agy_quota_cache = (time.monotonic(), agy_usage)
-            finally:
-                self._agy_quota_refreshing = False
+            code, stdout, _ = _run_quick_cmd([agy_exe, "usage"], timeout=10.0)
+            items = _parse_agy_usage_output(stdout) if code == 0 else []
+            if items or not self._agy_quota_cache[1]:
+                self._agy_quota_cache = (time.monotonic(), items)
 
-        threading.Thread(target=_worker, daemon=True, name="agy-quota-refresh").start()
+        with self._agy_quota_lock:
+            if self._agy_quota_thread and self._agy_quota_thread.is_alive():
+                return self._agy_quota_thread
+            agy_exe = find_agy_exe(self.agy_exe_override)
+            if not agy_exe:
+                return None
+            self._agy_quota_thread = threading.Thread(target=_worker, daemon=True, name="agy-quota-refresh")
+            self._agy_quota_thread.start()
+            return self._agy_quota_thread
 
-    def read_all_quotas(self) -> dict[str, Any]:
+    def read_all_quotas(self, *, fresh: bool = False) -> dict[str, Any]:
         result: dict[str, Any] = {}
         if self.magpie_quotas_path.is_file():
             try:
@@ -1272,10 +1261,15 @@ class HostAgentService:
             except (OSError, ValueError):
                 pass
         # Stale-while-revalidate Antigravity quota cache: never block HTTP /v1/status.
-        now_m = time.monotonic()
         cached_at, cached_items = self._agy_quota_cache
-        if cached_at == 0.0 or (now_m - cached_at) >= 60.0:
-            self._trigger_agy_quota_refresh()
+        if not cached_at or time.monotonic() - cached_at >= 60 or (fresh and not cached_items):
+            worker = self._trigger_agy_quota_refresh()
+            if fresh:
+                # Only direct owner queries wait. Never report the previous cycle after a failed refresh.
+                if worker:
+                    worker.join(timeout=11)
+                updated_at, items = self._agy_quota_cache
+                cached_items = items if updated_at > cached_at else []
         if cached_items:
             result["antigravity"] = {"usage": cached_items}
         return result
@@ -2748,8 +2742,8 @@ def create_host_agent_app(
         return await asyncio.to_thread(svc.get_status)
 
     @app.get("/v1/quotas", dependencies=[Depends(verify_request)])
-    async def quotas() -> dict[str, Any]:
-        return {"ok": True, "quotas": await asyncio.to_thread(svc.read_all_quotas)}
+    async def quotas(fresh: bool = False) -> dict[str, Any]:
+        return {"ok": True, "quotas": await asyncio.to_thread(svc.read_all_quotas, fresh=fresh)}
 
     @app.post("/v1/chat", dependencies=[Depends(verify_request)])
     async def fast_chat(payload: ChatCompletionRequest) -> dict[str, Any]:
